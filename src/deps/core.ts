@@ -1,1 +1,1 @@
-export {commandError, printStyled, span, line, table} from '../../../core/src/kit/text.js';
+export {commandError, printStyled, sanitizeBlock, span, line, table} from '../../../core/src/kit/text.js';

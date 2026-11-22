@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {mkdirSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {after, describe, it} from 'node:test';
-import {accessReader, docsRootFor, isolatedProjects, isProjectName, parseProjectAccess, projectDataDirFor, stateFileFor} from '../src/public.js';
+import {accessReader, docsRootFor, isolatedProjects, isProjectName, parseProjectAccess, projectDataDirFor, RULES_DIR, rulesFileFor, stateFileFor} from '../src/public.js';
 import {sandbox} from './helpers.js';
 
 const box = sandbox('public');
@@ -75,5 +75,31 @@ describe('readers', () => {
 		assert.deepEqual(isolatedProjects(dir), ['web']);
 		writeFileSync(f, state({id: 'ab12cd34', isolated: ['web', '../x'], stages: []}));
 		assert.deepEqual(isolatedProjects(dir), []);
+	});
+});
+
+describe('rules files', () => {
+	it('rulesFileFor builds the path from any module data dir and throws for an invalid name', () => {
+		assert.equal(RULES_DIR, 'rules');
+		assert.equal(rulesFileFor('/data/claude', 'web'), '/data/project/rules/web.yenarules');
+		for (const bad of ['', '..', 'a/b', '.', 'x\0y']) assert.throws(() => rulesFileFor('/data/claude', bad), /Invalid project name/);
+	});
+
+	it('the reader gives the file for a valid name only', () => {
+		const reader = accessReader('/data/claude');
+		assert.equal(reader.rulesFile('api'), '/data/project/rules/api.yenarules');
+		assert.equal(reader.rulesFile('../x'), undefined);
+	});
+
+	it('access lists every stage with its project', () => {
+		const access = parseProjectAccess(
+			state({isolated: ['web'], stages: [{project: 'web', path: '/s/web-stage-ab12cd34-1'}, {project: 'api', path: '/s/api-stage-ab12cd34-2'}]}),
+			docs,
+		);
+		assert.deepEqual(access.stages, [
+			{path: '/s/web-stage-ab12cd34-1', project: 'web'},
+			{path: '/s/api-stage-ab12cd34-2', project: 'api'},
+		]);
+		assert.equal(parseProjectAccess(state(null), docs).stages, undefined);
 	});
 });

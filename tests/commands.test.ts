@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import {existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
+import {existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {after, describe, it} from 'node:test';
 import type {StyledBlock, StyledSpan} from '../../../src/api.js';
 import {createProjectCommand} from '../src/commands.js';
 import plugin, {createPlugin, layoutFor} from '../src/index.js';
+import {DEFAULT_RULES, ensureProjectRules} from '../src/rules-store.js';
 import {STATE_FILE} from '../src/state.js';
 import {context, git, noopLog, repo, sandbox} from './helpers.js';
 
@@ -29,7 +30,7 @@ const run = async (...args: string[]): Promise<string> => {
 describe('project command', () => {
 	it('declares agent policies: list is safe, everything that changes access asks', () => {
 		const policy = Object.fromEntries((command.subcommands ?? []).map(s => [s.name, s.agent]));
-		assert.deepEqual(policy, {list: 'safe', new: 'confirm', isolate: 'confirm', stage: 'confirm', finish: 'confirm'});
+		assert.deepEqual(policy, {list: 'safe', new: 'confirm', isolate: 'confirm', stage: 'confirm', rules: 'safe', finish: 'confirm'});
 		const stage = command.subcommands!.find(s => s.name === 'stage')!;
 		assert.deepEqual(stage.subcommands!.map(s => [s.name, s.agent]), [['make', 'confirm'], ['apply', 'confirm']]);
 		assert.equal(command.agent, 'confirm');
@@ -192,5 +193,69 @@ describe('plugin', () => {
 		const written = JSON.parse(readFileSync(path.join(dataDir, STATE_FILE), 'utf8'));
 		assert.deepEqual(written, {v: 1, workplace: layout.workplace, stage: layout.stage, md: path.join(box.root, 'other', 'md', 'projects'), session: null});
 		assert.equal(typeof plugin, 'function');
+	});
+});
+
+describe('project rules files', () => {
+	const rulesIn = (data: string) => path.join(data, 'rules');
+	const fileIn = (data: string, name: string) => path.join(rulesIn(data), `${name}.yenarules`);
+	const fresh = path.join(box.root, 'fresh', 'project');
+
+	it('the default template closes secrets and .hyena, closes git hooks and asks for git config', () => {
+		assert.match(DEFAULT_RULES, /^\[deny read\]$/m);
+		assert.match(DEFAULT_RULES, /^\.hyena\/$/m);
+		assert.match(DEFAULT_RULES, /^\[deny write\]\n\*\*\/\.git\/hooks\/$/m);
+		assert.match(DEFAULT_RULES, /^\[ask write\]\n\*\*\/\.git\/config$/m);
+	});
+
+	it('are created at plugin start for every workplace project, 0600 in a 0700 folder', async () => {
+		await createPlugin(layout)({dataDir: fresh, log: noopLog, events: {emit() {}, on: () => () => {}}});
+		for (const name of ['web', 'api']) {
+			assert.equal(readFileSync(fileIn(fresh, name), 'utf8'), DEFAULT_RULES);
+			assert.equal(lstatSync(fileIn(fresh, name)).mode & 0o777, 0o600);
+		}
+		assert.equal(lstatSync(rulesIn(fresh)).mode & 0o777, 0o700);
+		assert.equal(existsSync(fileIn(fresh, 'notes')), false, 'docs-only projects have no workplace folder');
+		assert.deepEqual(readdirSync(rulesIn(fresh)).filter(n => n.endsWith('.tmp')), []);
+	});
+
+	it('are never overwritten and are created for a project on isolate', async () => {
+		const data = box.dataDir;
+		repo(path.join(layout.workplace, 'late'), {'c.txt': 'c\n'});
+		assert.equal(existsSync(fileIn(data, 'late')), false);
+		await run('isolate', 'late');
+		assert.equal(readFileSync(fileIn(data, 'late'), 'utf8'), DEFAULT_RULES);
+		writeFileSync(fileIn(data, 'web'), '[deny read]\nmine\n');
+		assert.equal(ensureProjectRules(data, layout), 0);
+		assert.equal(readFileSync(fileIn(data, 'web'), 'utf8'), '[deny read]\nmine\n');
+	});
+
+	it('project rules is read-only: lists projects, shows a file, says when missing', async () => {
+		assert.match(await run('rules'), /^ {2}web: rules file$/m);
+		const out = await run('rules', 'web');
+		assert.equal(out, `web: ${fileIn(box.dataDir, 'web')}\n[deny read]\nmine\n`);
+		assert.equal(await run('rules', 'notes'), 'notes: no rules file');
+		await assert.rejects(run('rules', '../x'), failure('invalid', /Invalid project name/));
+		await assert.rejects(run('rules', 'a', 'b'), failure('usage', /Usage: project rules/));
+	});
+
+	it('sanitizes the file text it prints', async () => {
+		writeFileSync(fileIn(box.dataDir, 'api'), '[deny read]\n\u001b[31mred\u001b[0m\n');
+		assert.equal((await run('rules', 'api')).includes('\u001b'), false);
+	});
+
+	it('refuses a symlinked rules folder and never follows a symlinked file', () => {
+		const other = path.join(box.root, 'elsewhere');
+		mkdirSync(other, {recursive: true});
+		const data = path.join(box.root, 'linked', 'project');
+		mkdirSync(data, {recursive: true});
+		symlinkSync(other, rulesIn(data));
+		assert.throws(() => ensureProjectRules(data, layout), /not a real folder/);
+		assert.deepEqual(readdirSync(other), []);
+		rmSync(rulesIn(data));
+		mkdirSync(rulesIn(data));
+		symlinkSync(path.join(other, 'target'), fileIn(data, 'web'));
+		assert.equal(ensureProjectRules(data, layout), 3, 'every project without a link gets a file');
+		assert.equal(existsSync(path.join(other, 'target')), false);
 	});
 });

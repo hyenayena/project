@@ -18,11 +18,20 @@ export const stateFileFor = (moduleDataDir: string): string => path.join(project
 
 export const docsRootFor = (moduleDataDir: string): string => path.join(hubDirFor(moduleDataDir), DOCS);
 
+export const RULES_DIR = 'rules';
+export const RULES_EXT = '.yenarules';
+
+export function rulesFileFor(moduleDataDir: string, name: string): string {
+	if (!isProjectName(name)) throw new Error('Invalid project name');
+	return path.join(projectDataDirFor(moduleDataDir), RULES_DIR, `${name}${RULES_EXT}`);
+}
+
 export type ProjectAccess = {
 	roots: string[];
 	docs: string;
 	managed: string[];
 	writable: string[];
+	stages?: Array<{path: string; project: string}>;
 };
 
 const isRoot = (v: unknown): v is string =>
@@ -47,16 +56,20 @@ export function parseProjectAccess(text: string, docs: string): ProjectAccess {
 	if (!session.isolated.every(isProjectName)) return locked(docs);
 	const isolated = new Set(session.isolated as string[]);
 	for (const name of isolated) access.writable.push(path.join(workplace, name), path.join(docs, name));
+	const stages: Array<{path: string; project: string}> = [];
 	for (const s of session.stages as unknown[]) {
 		if (!isRecord(s) || !isProjectName(s.project) || typeof s.path !== 'string') return locked(docs);
 		if (path.dirname(s.path) !== stage || !path.basename(s.path).startsWith(`${s.project}-stage-`)) return locked(docs);
 		if (isolated.has(s.project)) access.writable.push(s.path);
+		stages.push({path: s.path, project: s.project});
 	}
+	access.stages = stages;
 	return access;
 }
 
 export type AccessReader = {
 	dataDir: string;
+	rulesFile(name: string): string | undefined;
 	read(): Promise<ProjectAccess | undefined>;
 	readSync(): ProjectAccess | undefined;
 };
@@ -68,6 +81,7 @@ export function accessReader(moduleDataDir: string): AccessReader {
 		(error as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : locked(docs);
 	return {
 		dataDir: projectDataDirFor(moduleDataDir),
+		rulesFile: name => (isProjectName(name) ? rulesFileFor(moduleDataDir, name) : undefined),
 		read: async () => {
 			try {
 				return parseProjectAccess(await readFile(file, 'utf8'), docs);

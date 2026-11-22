@@ -1,10 +1,11 @@
 import {mkdir} from 'node:fs/promises';
 import path from 'node:path';
 import type {Command, Logger, StyledBlock, StyledSpan, Subcommand} from '../../../src/api.js';
-import {commandError, line, printStyled, span, table} from './deps/core.js';
+import {commandError, line, printStyled, sanitizeBlock, span, table} from './deps/core.js';
 import {type Git, runGit} from './git.js';
 import {noopLog} from './log.js';
 import {findProject, listProjects} from './projects.js';
+import {ensureProjectRules, readProjectRules} from './rules-store.js';
 import {checkName, type Layout, newSessionId, type ProjectState, readState, type Session, STATE_FILE, writeState} from './state.js';
 import {applyStage, makeStage, removeStage} from './stage.js';
 
@@ -16,7 +17,7 @@ export type ProjectDeps = {
 	now?: () => Date;
 };
 
-const LINE = 'project list | new <project> | isolate <project>… | stage make <project> | stage apply <project> <stageid> | finish';
+const LINE = 'project list | new <project> | isolate <project>… | rules [<project>] | stage make <project> | stage apply <project> <stageid> | finish';
 const USAGE = 'project <subcommand>';
 const PROJECT = {name: 'project', description: 'A project in the workplace or a docs-only one'};
 
@@ -59,6 +60,13 @@ const subcommands: Subcommand[] = [
 			},
 		],
 	},
+	{
+		name: 'rules',
+		usage: 'project rules [<project>]',
+		description: "Show a project's rules file (what the assistant may not read or change), or which projects have one",
+		args: [{name: 'project', description: 'Project name; omit to list every project'}],
+		agent: 'safe',
+	},
 	{name: 'finish', usage: 'project finish', description: 'End the work session: everything read-only again, stages removed', agent: 'confirm'},
 ];
 
@@ -83,6 +91,28 @@ export function createProjectCommand(deps: ProjectDeps): Command {
 	const startSession = (state: ProjectState): Session => {
 		state.session ??= {id: newSessionId(), startedAt: now().toISOString(), isolated: [], nextStage: 1, stages: []};
 		return state.session;
+	};
+
+	const ensureRules = (): void => {
+		try {
+			ensureProjectRules(deps.dataDir, layout, log);
+		} catch (error) {
+			log.warn('project rules not ensured', {err: error});
+		}
+	};
+
+	const rules = (name: string | undefined): string => {
+		if (name === undefined) {
+			const rows = listProjects(layout)
+				.filter(p => p.files)
+				.map(p => `  ${p.name}: ${readProjectRules(deps.dataDir, p.name).state === 'ok' ? 'rules file' : 'no rules file'}`);
+			return rows.length === 0 ? 'No projects in the workplace' : ['Projects:', ...rows].join('\n');
+		}
+		const project = checkName(name);
+		const read = readProjectRules(deps.dataDir, project);
+		if (read.state === 'missing') return `${project}: no rules file`;
+		if (read.state !== 'ok') return `${project}: the rules file is not usable (${read.state === 'too-large' ? 'too large' : 'not a regular file'})`;
+		return [`${project}: ${read.file}`, sanitizeBlock(read.text ?? '')].join('\n');
 	};
 
 	const list = (): StyledBlock[] => {
@@ -119,6 +149,7 @@ export function createProjectCommand(deps: ProjectDeps): Command {
 		if (findProject(layout, project)) throw commandError('invalid', `Project ${project} already exists. Run "project list"`);
 		const dir = path.join(layout.md, project);
 		await mkdir(dir, {recursive: true});
+		ensureRules();
 		log.info('project created');
 		return [
 			`Created docs-only project ${project}: ${dir}`,
@@ -137,6 +168,7 @@ export function createProjectCommand(deps: ProjectDeps): Command {
 		for (const name of wanted) if (!s.isolated.includes(name)) s.isolated.push(name);
 		for (const name of wanted) await mkdir(path.join(layout.md, name), {recursive: true});
 		save(state);
+		ensureRules();
 		log.info('isolated', {count: wanted.length, total: s.isolated.length});
 		const writable = wanted.flatMap(n => [
 			...(findProject(layout, n)?.files ? [path.join(layout.workplace, n)] : []),
@@ -264,6 +296,10 @@ export function createProjectCommand(deps: ProjectDeps): Command {
 					else throw commandError('usage', 'Usage: project stage make <project> | project stage apply <project> <stageid>');
 					return;
 				}
+				case 'rules':
+					if (rest.length > 1) throw commandError('usage', 'Usage: project rules [<project>]');
+					ctx.print(await serial(async () => rules(rest[0])));
+					return;
 				case 'finish':
 					exact(0, 'project finish');
 					ctx.print(await serial(finish));

@@ -4,6 +4,7 @@ import type {ModulePlugin} from '../../../src/api.js';
 import {createProjectCommand} from './commands.js';
 import {noopLog} from './log.js';
 import {docsRootFor} from './public.js';
+import {ensureProjectRules} from './rules-store.js';
 import {type Layout, readState, STATE_FILE, writeState} from './state.js';
 
 export const WORKPLACE_DIR = '/workplace';
@@ -29,6 +30,11 @@ export function createPlugin(base: Partial<Layout> = {}): ModulePlugin {
 			mkdirSync(layout.stage, {recursive: true});
 		} catch (error) {
 			log.warn('stage dir not created', {err: error});
+		}
+		try {
+			ensureProjectRules(host.dataDir, layout, log);
+		} catch (error) {
+			log.warn('project rules not ensured', {err: error});
 		}
 		return [createProjectCommand({layout, dataDir: host.dataDir, log})];
 	};
