@@ -3,3 +3,6 @@
 /src/public.ts
 /src/state.ts
 /src/rules-store.ts
+
+[deny export]
+@state.json
