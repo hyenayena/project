@@ -1,6 +1,7 @@
 {
 	"name": "project",
 	"version": "0.4.7",
+	"category": "dev",
 	"description": "Project management: mounted projects are read-only until isolated; stages copy a project for parallel work",
 	"runtime": "node",
 	"entry": "src/index.ts",
