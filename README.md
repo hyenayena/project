@@ -71,7 +71,7 @@ The module writes its state to `<YENA_DATA>/project/state.json` (atomically, als
 
 ## Workflow
 
-Before a change, the user says which projects it touches, or the architect asks (unless it is obvious). The architect then isolates exactly those projects, plans, and the pipeline goes on as usual. Stages are for parallel work on one project (e.g. different branches): one stage per coder, applied back one at a time. `project finish` when the work is done. The details are in the md hub (`CLAUDE.md`, `agents/architect.md`, `commands/pipeline.md`).
+Before a change, the user says which projects it touches, or the chat asks (unless it is obvious). The chat then isolates exactly those projects and works on them. Stages are for parallel work on one project (e.g. different branches), applied back one at a time. `project finish` when the work is done. The details are in the md hub (`CLAUDE.md`).
 
 ## Layout
 
