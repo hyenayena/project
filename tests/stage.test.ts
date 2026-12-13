@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {after, describe, it} from 'node:test';
 import {runGit} from '../src/git.js';
@@ -31,6 +31,25 @@ describe('makeStage', () => {
 		assert.equal(readlinkSync(path.join(stage.path, 'link')), 'a.txt');
 		git(web, 'checkout', '--', 'a.txt');
 		rmSync(path.join(web, 'link'));
+	});
+
+	it('leaves out a folder it may not read when git ignores it, and refuses one git keeps', {skip: process.getuid?.() === 0 && 'root reads every folder'}, async () => {
+		const priv = path.join(layout.workplace, 'priv');
+		repo(priv, {'a.txt': 'a\n', '.gitignore': 'data/\n'});
+		mkdirSync(path.join(priv, 'data'));
+		writeFileSync(path.join(priv, 'data', 'secret'), 's');
+		chmodSync(path.join(priv, 'data'), 0o000);
+		try {
+			const stage = await make('priv');
+			assert.ok(existsSync(path.join(stage.path, 'a.txt')));
+			assert.ok(!existsSync(path.join(stage.path, 'data')));
+			mkdirSync(path.join(priv, 'kept'));
+			chmodSync(path.join(priv, 'kept'), 0o000);
+			await assert.rejects(make('priv'), /which git does not ignore/);
+		} finally {
+			chmodSync(path.join(priv, 'data'), 0o700);
+			if (existsSync(path.join(priv, 'kept'))) chmodSync(path.join(priv, 'kept'), 0o700);
+		}
 	});
 
 	it('refuses a project without a folder and an existing target', async () => {
@@ -148,6 +167,7 @@ describe('scanTree', () => {
 		assert.deepEqual(await scanTree(root), {
 			repos: ['1/2/3/4/5/6', 'modules/a', 'modules/a/inner/deep'],
 			nodeModules: ['lib/node_modules', 'node_modules'],
+			unreadable: [],
 		});
 	});
 

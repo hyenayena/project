@@ -37,7 +37,9 @@ async function requireRepo(git: Git, dir: string, what: string): Promise<void> {
 	if (!(await isTopLevel(git, dir))) throw new Error(`The ${what} ${dir} is not the top level of a git repository`);
 }
 
-export type TreeScan = {repos: string[]; nodeModules: string[]};
+export type TreeScan = {repos: string[]; nodeModules: string[]; unreadable: string[]};
+
+const DENIED = new Set(['EACCES', 'EPERM']);
 export type ScanLimits = {depth: number; folders: number; repos: number; nodeModules: number};
 
 const SCAN_LIMITS: ScanLimits = {depth: 6, folders: 50_000, repos: MAX_NESTED, nodeModules: MAX_LINKS};
@@ -45,6 +47,7 @@ const SCAN_LIMITS: ScanLimits = {depth: 6, folders: 50_000, repos: MAX_NESTED, n
 export async function scanTree(root: string, limits: ScanLimits = SCAN_LIMITS): Promise<TreeScan> {
 	const repos: string[] = [];
 	const nodeModules: string[] = [];
+	const unreadable: string[] = [];
 	let level = [''];
 	let visited = 0;
 	for (let depth = 0; level.length > 0; depth++) {
@@ -53,8 +56,13 @@ export async function scanTree(root: string, limits: ScanLimits = SCAN_LIMITS): 
 			if (++visited > limits.folders) throw new Error(`${root} has too many folders to stage`);
 			const dir = path.join(root, rel);
 			const entries = await readdir(dir, {withFileTypes: true}).catch((error: NodeJS.ErrnoException) => {
+				if (rel !== '' && DENIED.has(error.code ?? '')) return undefined;
 				throw new Error(`Cannot read ${dir}: ${error.code ?? 'read failed'}`);
 			});
+			if (!entries) {
+				unreadable.push(rel);
+				continue;
+			}
 			for (const e of entries) {
 				const child = rel === '' ? e.name : `${rel}/${e.name}`;
 				if (e.name === '.git') {
@@ -69,7 +77,7 @@ export async function scanTree(root: string, limits: ScanLimits = SCAN_LIMITS): 
 		}
 		level = next;
 	}
-	return {repos: repos.sort(), nodeModules: nodeModules.sort()};
+	return {repos: repos.sort(), nodeModules: nodeModules.sort(), unreadable: unreadable.sort()};
 }
 
 async function insideDir(root: string, rel: string): Promise<string> {
@@ -140,9 +148,17 @@ export async function makeStage(p: {layout: Layout; session: Session; project: s
 		}
 		links.push(rel);
 	}
+	// A folder yena may not read stays out of the stage; only an ignored one, so the stage's diff never reads it as deleted.
+	for (const rel of scan.unreadable) {
+		const own = owner(rel, repoPaths);
+		if (own === '' && !outerRepo) continue;
+		const ignored = await git(path.join(src, own), ['check-ignore', '-q', '--', relTo(own, rel)]);
+		if (ignored.code !== 0) throw new Error(`Cannot read ${path.join(src, rel)}, which git does not ignore, so ${p.project} cannot be staged`);
+	}
 	if (![...repoPaths, ...links].every(isRelPath)) throw new Error(`${src} has a path that cannot be staged`);
 
 	const linkAbs = new Set(links.map(rel => path.join(src, rel)));
+	const skipped = new Set([...linkAbs, ...scan.unreadable.map(rel => path.join(src, rel))]);
 	try {
 		await cp(src, dst, {
 			recursive: true,
@@ -150,7 +166,7 @@ export async function makeStage(p: {layout: Layout; session: Session; project: s
 			errorOnExist: true,
 			force: false,
 			preserveTimestamps: true,
-			filter: s => !linkAbs.has(s),
+			filter: s => !skipped.has(s),
 		});
 	} catch (error) {
 		await rm(dst, {recursive: true, force: true}).catch(() => {});
