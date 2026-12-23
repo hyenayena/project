@@ -16,6 +16,10 @@ Project management for yena, as a plugin (depends on `md`). yena can change its 
 | `project isolate <name>…` | confirm | Makes the projects writable for the work session: folder, docs folder (created when missing) and stages. Adds to what is already isolated. |
 | `project stage make <name>` | confirm | Copies the project folder into a new stage and prints only its absolute path |
 | `project stage apply <name> <stageid>` | confirm | Moves the stage's changes into `/workplace/<name>` as uncommitted changes; the stage is kept |
+| `project worktree add <name> <worktree> [--from <commit>]` | confirm | Makes a git worktree of an isolated project in `/workplace/<name>/.yena-worktrees/<worktree>`, on the branch of the same name (a new one unless it exists), and prints its path |
+| `project worktree list [<name>]` | safe | The worktrees with their branches |
+| `project worktree remove <name> <worktree> [--force]` | confirm | Deletes the worktree's folder; the branch and its commits stay. Refuses uncommitted changes without `--force` |
+| `diff [<name>] [<path>]` | deny | Every uncommitted change of the isolated projects, or of one: tracked and new files, nested repositories and worktrees, up to 60 lines a file (a `<path>` shows it whole). Only the user: it shows files the rules may close to the assistant |
 | `project finish` | confirm | Ends the work session: every project read-only again, all its stages deleted; the answer names the projects whose docs and task files are read-only again |
 | `project rules [<name>]` | safe | Shows a project's rules file (sanitized), or lists which projects have one |
 
@@ -38,6 +42,16 @@ Started by the first `isolate` or `stage make`, ended by `finish`. It is not tie
   
   Conflicts leave markers. A project without nested repos reports as before (conflicts fail the command with the list of files; a stage with no changes reports so). Otherwise there is one line per repo (`  . : N files changed`, `  modules/x: conflicts in: …`, `  modules/y: not applied: …`) and the footer `Left uncommitted. The stage is kept.`; the command fails when any repo had conflicts or failed. A stage made before nested repos were recorded (no `nested` in its record) applies only the outer repo and says so when the stage has nested repos.
 - `finish` removes the links without touching the originals.
+
+### Worktrees
+
+For several branches of one project side by side, e.g. a chat on each (`src/worktree.ts`).
+
+- They live inside the project, so its isolation, sandbox and rules cover them (the rules module also judges a worktree's path as the project's own); `.git/info/exclude` keeps the folder out of `git status`. Stages leave the folder out.
+- Nothing is in the state file: git and the folder are the record, and `finish` keeps them.
+- The links between a worktree and `.git` are relative, so git works there on the computer too; the worktree is locked, so no `git worktree prune` drops it.
+- Git-ignored `node_modules` are links to the project's own, as in a stage. Nested repositories are not in a worktree; a stage has them.
+- A project whose `.git` is not a folder (a submodule, a worktree itself) gets none. The repository's hooks do not run.
 
 Export (`yena.json` `export.deny`): `state.json` (this machine's work session: isolated projects and stage paths).
 
@@ -76,7 +90,7 @@ Before a change, the user says which projects it touches, or the chat asks (unle
 
 ## Layout
 
-`src/`: `public.ts` (the public entry above; pure), `deps/md.ts` (the only import of another module: md's `hubDirFor`), `index.ts` (plugin, layout, state at load), `commands.ts` (the `project` command, one state change at a time), `state.ts` (names, state file), `projects.ts` (listing), `stage.ts` (make, apply, remove), `git.ts` (the only place that spawns: `git` without a shell, `safe.directory` for that call only, credential variables removed, 120 s timeout).
+`src/`: `public.ts` (the public entry above; pure), `deps/md.ts` (the only import of another module: md's `hubDirFor`), `index.ts` (plugin, layout, state at load), `commands.ts` (the `project` command, one state change at a time), `state.ts` (names, state file), `projects.ts` (listing), `stage.ts` (make, apply, remove), `worktree.ts` (git worktrees), `diff.ts` (the `diff` command), `git.ts` (the only place that spawns: `git` without a shell, `safe.directory` for that call only, credential variables removed, 120 s timeout).
 
 Tests: `npm test` in this directory (they need `git`).
 

@@ -6,7 +6,8 @@ import {type Git, runGit} from './git.js';
 import {noopLog} from './log.js';
 import {findProject, listProjects} from './projects.js';
 import {ensureProjectRules, readProjectRules} from './rules-store.js';
-import {checkName, type Layout, newSessionId, type ProjectState, readState, type Session, STATE_FILE, writeState} from './state.js';
+import {checkName, isName, type Layout, newSessionId, type ProjectState, readState, type Session, STATE_FILE, writeState} from './state.js';
+import {addWorktree, listWorktrees, removeWorktree} from './worktree.js';
 import {applyStage, makeStage, removeStage} from './stage.js';
 
 export type ProjectDeps = {
@@ -17,7 +18,7 @@ export type ProjectDeps = {
 	now?: () => Date;
 };
 
-const LINE = 'project list | new <project> | isolate <project>… | rules [<project>] | stage make <project> | stage apply <project> <stageid> | finish';
+const LINE = 'project list | new <project> | isolate <project>… | rules [<project>] | stage make <project> | stage apply <project> <stageid> | worktree add|list|remove | finish';
 const USAGE = 'project <subcommand>';
 const PROJECT = {name: 'project', description: 'A project in the workplace or a docs-only one'};
 
@@ -56,6 +57,41 @@ const subcommands: Subcommand[] = [
 				usage: 'project stage apply <project> <stageid>',
 				description: "Move a stage's changes into the project (as uncommitted changes)",
 				args: [PROJECT, {name: 'stageid', description: 'The stage, as project list shows it'}],
+				agent: 'confirm',
+			},
+		],
+	},
+	{
+		name: 'worktree',
+		aliases: ['wt'],
+		usage: 'project worktree <subcommand>',
+		description: 'Git worktrees of a project: branches worked on side by side, each in its own folder',
+		args: [{name: 'subcommand', description: 'add, list or remove'}],
+		agent: 'confirm',
+		subcommands: [
+			{
+				name: 'add',
+				usage: 'project worktree add <project> <name> [--from <commit>]',
+				description: 'Make a worktree on the branch <name> (a new one unless it exists); prints its folder',
+				args: [PROJECT, {name: 'name', description: 'Name of the worktree and of its branch'}],
+				options: [{name: '--from', value: 'commit', description: 'Where a new branch starts; the project\'s current commit without it'}],
+				agent: 'confirm',
+			},
+			{
+				name: 'list',
+				aliases: ['ls'],
+				usage: 'project worktree list [<project>]',
+				description: 'List the worktrees',
+				args: [{name: 'project', description: 'Project name; omit for every project'}],
+				agent: 'safe',
+			},
+			{
+				name: 'remove',
+				aliases: ['rm'],
+				usage: 'project worktree remove <project> <name> [--force]',
+				description: 'Delete a worktree\'s folder; its branch and commits stay',
+				args: [PROJECT, {name: 'name', description: 'The worktree, as project worktree list shows it'}],
+				options: [{name: '--force', description: 'Also with uncommitted changes, which are lost'}],
 				agent: 'confirm',
 			},
 		],
@@ -115,11 +151,13 @@ export function createProjectCommand(deps: ProjectDeps): Command {
 		return [`${project}: ${read.file}`, sanitizeBlock(read.text ?? '')].join('\n');
 	};
 
-	const list = (): StyledBlock[] => {
+	const list = async (): Promise<StyledBlock[]> => {
 		const state = load();
 		const projects = listProjects(layout);
 		const s = state.session;
 		const blocks: StyledBlock[] = [];
+		const trees = new Map<string, string[]>();
+		for (const p of projects) if (p.files) trees.set(p.name, (await listWorktrees(git, layout, p.name)).map(t => t.name));
 		if (projects.length === 0) blocks.push(line(`No projects in ${layout.workplace} or ${layout.md}`));
 		else {
 			blocks.push(line(span('Projects', {bold: true}), span(` (files in ${layout.workplace}, docs in ${layout.md}):`, {tone: 'muted'})));
@@ -131,6 +169,11 @@ export function createProjectCommand(deps: ProjectDeps): Command {
 				if (stages.length > 0) {
 					if (stateCell.length > 0) stateCell.push('  ');
 					stateCell.push(span(`stages ${stages.join(', ')}`, {tone: 'accent'}));
+				}
+				const own = trees.get(p.name) ?? [];
+				if (own.length > 0) {
+					if (stateCell.length > 0) stateCell.push('  ');
+					stateCell.push(span(`worktrees ${own.join(', ')}`, {tone: 'accent'}));
 				}
 				return [span(p.name, {bold: true}), span(where, {tone: 'muted'}), stateCell];
 			});
@@ -232,6 +275,43 @@ export function createProjectCommand(deps: ProjectDeps): Command {
 		return report;
 	};
 
+	const isolatedProject = (name: string | undefined): string => {
+		const project = checkName(name);
+		if (!findProject(layout, project)?.files) throw commandError('not-found', `No project ${project} in the workplace. Run "project list"`);
+		if (!load().session?.isolated.includes(project)) throw commandError('not-isolated', `${project} is read-only; run "project isolate ${project}" first`);
+		return project;
+	};
+	const treeName = (name: string | undefined): string => {
+		if (!isName(name)) throw commandError('invalid', 'Invalid worktree name: use letters, digits, ".", "_" or "-" (up to 64)');
+		return name;
+	};
+
+	const worktreeAdd = async (rawProject: string, rawName: string, from: string | undefined): Promise<string> => {
+		const project = isolatedProject(rawProject);
+		const t = await addWorktree({git, layout, project, name: treeName(rawName), ...(from !== undefined && {from})});
+		log.info('worktree added', {created: t.created, links: t.links});
+		return [
+			t.path,
+			`On the ${t.created ? 'new ' : ''}branch ${t.branch}; uncommitted changes of ${project} are not in it.${t.links > 0 ? ` ${plural(t.links, 'node_modules folder')} linked from the project: install no packages here.` : ''}`,
+			...(t.nested > 0 ? [`${plural(t.nested, 'nested repository').replace('repositorys', 'repositories')} of ${project} left out; "project stage make ${project}" copies those too.`] : []),
+		].join('\n');
+	};
+
+	const worktreeList = async (name: string | undefined): Promise<string> => {
+		if (name !== undefined && !findProject(layout, checkName(name))?.files) throw commandError('not-found', `No project ${name} in the workplace. Run "project list"`);
+		const names = name === undefined ? listProjects(layout).filter(p => p.files).map(p => p.name) : [name];
+		const rows: string[] = [];
+		for (const p of names) for (const t of await listWorktrees(git, layout, p)) rows.push(`${p}  ${t.name}  ${t.branch ?? 'no branch'}  ${t.path}`);
+		return rows.length === 0 ? 'No worktrees' : sanitizeBlock(rows.join('\n'));
+	};
+
+	const worktreeRemove = async (rawProject: string, rawName: string, force: boolean): Promise<string> => {
+		const project = isolatedProject(rawProject);
+		const t = await removeWorktree({git, layout, project, name: treeName(rawName), force});
+		log.info('worktree removed', {force});
+		return `Removed the worktree ${t.name} of ${project}.${t.branch === undefined ? '' : ` Its branch ${t.branch} stays.`}`;
+	};
+
 	const finish = async (): Promise<string> => {
 		const state = load();
 		const s = state.session;
@@ -280,7 +360,7 @@ export function createProjectCommand(deps: ProjectDeps): Command {
 				case 'list':
 				case 'ls':
 					exact(0, 'project list');
-					printStyled(ctx, await serial(async () => list()));
+					printStyled(ctx, await serial(list));
 					return;
 				case 'new':
 					exact(1, 'project new <project>');
@@ -295,6 +375,19 @@ export function createProjectCommand(deps: ProjectDeps): Command {
 					else if (action === 'apply' && more.length === 2) ctx.print(await serial(() => stageApply(more[0] as string, more[1] as string)));
 					else throw commandError('usage', 'Usage: project stage make <project> | project stage apply <project> <stageid>');
 					return;
+				}
+				case 'worktree':
+				case 'wt': {
+					const [action, ...more] = rest;
+					if ((action === 'list' || action === 'ls') && more.length <= 1) return ctx.print(await serial(() => worktreeList(more[0])));
+					if (action === 'add' && (more.length === 2 || (more.length === 4 && more[2] === '--from'))) {
+						return ctx.print(await serial(() => worktreeAdd(more[0] as string, more[1] as string, more[3])));
+					}
+					const names = more.filter(a => a !== '--force');
+					if ((action === 'remove' || action === 'rm') && names.length === 2) {
+						return ctx.print(await serial(() => worktreeRemove(names[0] as string, names[1] as string, names.length < more.length)));
+					}
+					throw commandError('usage', 'Usage: project worktree add <project> <name> [--from <commit>] | project worktree list [<project>] | project worktree remove <project> <name> [--force]');
 				}
 				case 'rules':
 					if (rest.length > 1) throw commandError('usage', 'Usage: project rules [<project>]');

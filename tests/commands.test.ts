@@ -30,7 +30,7 @@ const run = async (...args: string[]): Promise<string> => {
 describe('project command', () => {
 	it('declares agent policies: list is safe, everything that changes access asks', () => {
 		const policy = Object.fromEntries((command.subcommands ?? []).map(s => [s.name, s.agent]));
-		assert.deepEqual(policy, {list: 'safe', new: 'confirm', isolate: 'confirm', stage: 'confirm', rules: 'safe', finish: 'confirm'});
+		assert.deepEqual(policy, {list: 'safe', new: 'confirm', isolate: 'confirm', stage: 'confirm', worktree: 'confirm', rules: 'safe', finish: 'confirm'});
 		const stage = command.subcommands!.find(s => s.name === 'stage')!;
 		assert.deepEqual(stage.subcommands!.map(s => [s.name, s.agent]), [['make', 'confirm'], ['apply', 'confirm']]);
 		assert.equal(command.agent, 'confirm');
@@ -189,7 +189,7 @@ describe('plugin', () => {
 		assert.equal(layoutFor('/data/project').workplace, '/workplace');
 		const dataDir = path.join(box.root, 'other', 'project');
 		const commands = await createPlugin({workplace: layout.workplace, stage: layout.stage})({dataDir, log: noopLog, events: {emit() {}, on: () => () => {}}});
-		assert.deepEqual(commands.map(c => c.name), ['project']);
+		assert.deepEqual(commands.map(c => c.name), ['project', 'diff']);
 		const written = JSON.parse(readFileSync(path.join(dataDir, STATE_FILE), 'utf8'));
 		assert.deepEqual(written, {v: 1, workplace: layout.workplace, stage: layout.stage, md: path.join(box.root, 'other', 'md', 'projects'), session: null});
 		assert.equal(typeof plugin, 'function');

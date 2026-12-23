@@ -37,6 +37,9 @@ async function requireRepo(git: Git, dir: string, what: string): Promise<void> {
 	if (!(await isTopLevel(git, dir))) throw new Error(`The ${what} ${dir} is not the top level of a git repository`);
 }
 
+/** Git worktrees of a project (worktree.ts); not a part of the project, so no scan or stage enters it. */
+export const WORKTREES_DIR = '.yena-worktrees';
+
 export type TreeScan = {repos: string[]; nodeModules: string[]; unreadable: string[]};
 
 const DENIED = new Set(['EACCES', 'EPERM']);
@@ -67,7 +70,7 @@ export async function scanTree(root: string, limits: ScanLimits = SCAN_LIMITS): 
 				const child = rel === '' ? e.name : `${rel}/${e.name}`;
 				if (e.name === '.git') {
 					if (rel !== '') repos.push(rel);
-				} else if (e.isDirectory()) {
+				} else if (e.isDirectory() && !(rel === '' && e.name === WORKTREES_DIR)) {
 					if (e.name === 'node_modules') nodeModules.push(child);
 					else if (depth < limits.depth) next.push(child);
 				}
@@ -158,7 +161,7 @@ export async function makeStage(p: {layout: Layout; session: Session; project: s
 	if (![...repoPaths, ...links].every(isRelPath)) throw new Error(`${src} has a path that cannot be staged`);
 
 	const linkAbs = new Set(links.map(rel => path.join(src, rel)));
-	const skipped = new Set([...linkAbs, ...scan.unreadable.map(rel => path.join(src, rel))]);
+	const skipped = new Set([path.join(src, WORKTREES_DIR), ...linkAbs, ...scan.unreadable.map(rel => path.join(src, rel))]);
 	try {
 		await cp(src, dst, {
 			recursive: true,
