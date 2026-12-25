@@ -4,6 +4,7 @@ import path from 'node:path';
 import {after, describe, it} from 'node:test';
 import type {StyledBlock, StyledSpan} from '../../../src/api.js';
 import {createProjectCommand} from '../src/commands.js';
+import {createDiffCommand} from '../src/diff.js';
 import plugin, {createPlugin, layoutFor} from '../src/index.js';
 import {DEFAULT_RULES, ensureProjectRules} from '../src/rules-store.js';
 import {STATE_FILE} from '../src/state.js';
@@ -32,7 +33,7 @@ describe('project command', () => {
 		const policy = Object.fromEntries((command.subcommands ?? []).map(s => [s.name, s.agent]));
 		assert.deepEqual(policy, {list: 'safe', new: 'confirm', isolate: 'confirm', stage: 'confirm', worktree: 'confirm', rules: 'safe', finish: 'confirm'});
 		const stage = command.subcommands!.find(s => s.name === 'stage')!;
-		assert.deepEqual(stage.subcommands!.map(s => [s.name, s.agent]), [['make', 'confirm'], ['apply', 'confirm']]);
+		assert.deepEqual(stage.subcommands!.map(s => [s.name, s.agent]), [['make', 'safe'], ['apply', 'confirm'], ['remove', 'confirm']]);
 		assert.equal(command.agent, 'confirm');
 	});
 
@@ -127,6 +128,28 @@ describe('project command', () => {
 		assert.equal(readFileSync(path.join(layout.workplace, 'web', 'a.txt'), 'utf8'), 'staged\n');
 		assert.ok(existsSync(stage), 'the stage is kept');
 		git(path.join(layout.workplace, 'web'), 'checkout', '--', '.');
+	});
+
+	it('makes several stages at once, applies them together, shows them in diff and removes them', async () => {
+		const web = path.join(layout.workplace, 'web');
+		const paths = (await run('stage', 'make', 'web', '2')).split('\n');
+		assert.equal(paths.length, 2);
+		const ids = paths.map(p => p.split('-').pop() as string);
+		writeFileSync(path.join(paths[0]!, 'first.txt'), '1\n');
+		writeFileSync(path.join(paths[1]!, 'second.txt'), '2\n');
+		git(paths[1]!, 'add', '-A');
+		git(paths[1]!, 'commit', '-qm', 'in the stage');
+		const {printed, ctx} = context();
+		await createDiffCommand({layout, stateFile}).run(['web'], ctx);
+		assert.match(printed.join('\n'), new RegExp(`web, stage ${ids[1]}\\n +second\\.txt`));
+		assert.match(await run('stage', 'apply', 'web', ...ids), new RegExp(`Applied stage ${ids[0]} [^]*Applied stage ${ids[1]} `));
+		assert.ok(existsSync(path.join(web, 'first.txt')) && existsSync(path.join(web, 'second.txt')));
+		for (const f of ['first.txt', 'second.txt']) rmSync(path.join(web, f));
+		assert.match(await run('stage', 'remove', 'web', ids[0]!), /Removed stage/);
+		assert.ok(!existsSync(paths[0]!) && existsSync(paths[1]!));
+		await assert.rejects(run('stage', 'apply', 'web', ids[0]!), failure('not-found', /No stage/));
+		await assert.rejects(run('stage', 'make', 'web', '9'), failure('invalid', /from 1 to 8/));
+		await run('stage', 'remove', 'web', ids[1]!);
 	});
 
 	it('finish removes the stages and ends the session', async () => {

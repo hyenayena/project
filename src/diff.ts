@@ -5,7 +5,7 @@ import {commandError, line, printStyled, sanitizeBlock, span} from './deps/core.
 import {type Git, runGit} from './git.js';
 import {findProject} from './projects.js';
 import {scanTree} from './stage.js';
-import {checkName, type Layout, readState} from './state.js';
+import {checkName, type Layout, readState, type StageRecord} from './state.js';
 import {listWorktrees} from './worktree.js';
 
 /** Every uncommitted change of the projects being worked on, as Claude Code's /diff: tracked and new files, nested repositories and worktrees too. */
@@ -76,32 +76,37 @@ async function newFile(dir: string, name: string): Promise<FileDiff> {
 	}
 }
 
-export type RepoDiff = {label: string; files: FileDiff[]; more: number; failed?: string};
+/** `own`: where the repository is in the project ("modules/x/"), so a path of the project finds its files. */
+export type RepoDiff = {label: string; own?: string; files: FileDiff[]; more: number; failed?: string};
 
-async function repoDiff(git: Git, dir: string, label: string): Promise<RepoDiff> {
+async function repoDiff(git: Git, dir: string, label: string, own: string, from?: string | null): Promise<RepoDiff> {
 	try {
 		const head = await git(dir, [...QUIET, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
-		const base = head.code === 0 ? 'HEAD' : (await git(dir, ['hash-object', '-t', 'tree', '/dev/null'])).stdout.toString('utf8').trim();
+		const base = from ? from : head.code === 0 ? 'HEAD' : (await git(dir, ['hash-object', '-t', 'tree', '/dev/null'])).stdout.toString('utf8').trim();
 		const diff = await git(dir, [...QUIET, 'diff', base, '--no-color', '--no-ext-diff', '--no-textconv', '--no-relative', '--ignore-submodules=dirty', '--src-prefix=a/', '--dst-prefix=b/', '--']);
 		if (diff.code !== 0) throw new Error(diff.stderr.trim().slice(0, 300));
 		const others = await git(dir, [...QUIET, 'ls-files', '--others', '--exclude-standard', '-z']);
 		// A nested repository shows as "dir/"; it has a part of its own.
 		const names = others.stdout.toString('utf8').split('\0').filter(n => n !== '' && !n.endsWith('/'));
 		const files = [...parsePatch(diff.stdout.toString('utf8')), ...(await Promise.all(names.slice(0, UNTRACKED_MAX).map(n => newFile(dir, n))))];
-		return {label, files: files.sort((a, b) => (a.name < b.name ? -1 : 1)), more: Math.max(0, names.length - UNTRACKED_MAX)};
+		return {label, own, files: files.sort((a, b) => (a.name < b.name ? -1 : 1)), more: Math.max(0, names.length - UNTRACKED_MAX)};
 	} catch (error) {
-		return {label, files: [], more: 0, failed: (error as Error).message};
+		return {label, own, files: [], more: 0, failed: (error as Error).message};
 	}
 }
 
-async function projectDiffs(git: Git, layout: Layout, project: string): Promise<RepoDiff[]> {
+async function projectDiffs(git: Git, layout: Layout, project: string, stages: readonly StageRecord[]): Promise<RepoDiff[]> {
 	const root = path.join(layout.workplace, project);
 	const isRepo = async (dir: string) => (await lstat(path.join(dir, '.git')).catch(() => undefined)) !== undefined;
-	const nested = (await scanTree(root)).repos.map(rel => ({dir: path.join(root, rel), label: `${project}/${rel}`}));
-	const trees = (await listWorktrees(git, layout, project)).map(t => ({dir: t.path, label: `${project}, worktree ${t.name}${t.branch === undefined || t.branch === t.name ? '' : ` (${t.branch})`}`}));
-	const all = [...((await isRepo(root)) ? [{dir: root, label: project}] : []), ...nested, ...trees];
+	const nested = (await scanTree(root)).repos.map(rel => ({dir: path.join(root, rel), label: `${project}/${rel}`, own: `${rel}/`}));
+	const trees = (await listWorktrees(git, layout, project)).map(t => ({dir: t.path, label: `${project}, worktree ${t.name}${t.branch === undefined || t.branch === t.name ? '' : ` (${t.branch})`}`, own: ''}));
+	const staged = stages.flatMap(s => [
+		{dir: s.path, label: `${project}, stage ${s.id}`, own: '', from: s.base},
+		...(s.nested ?? []).map(n => ({dir: path.join(s.path, n.path), label: `${project}/${n.path}, stage ${s.id}`, own: `${n.path}/`, from: n.base})),
+	]);
+	const all: Array<{dir: string; label: string; own: string; from?: string | null}> = [...((await isRepo(root)) ? [{dir: root, label: project, own: ''}] : []), ...nested, ...trees, ...staged];
 	const out: RepoDiff[] = [];
-	for (let i = 0; i < all.length; i += 8) out.push(...(await Promise.all(all.slice(i, i + 8).map(r => repoDiff(git, r.dir, r.label)))));
+	for (let i = 0; i < all.length; i += 8) out.push(...(await Promise.all(all.slice(i, i + 8).map(r => repoDiff(git, r.dir, r.label, r.own, r.from)))));
 	return out;
 }
 
@@ -153,15 +158,16 @@ export function createDiffCommand(deps: {layout: Layout; stateFile: string; git?
 			{name: 'project', description: 'A project in the workplace; omit for every isolated one'},
 			{name: 'path', description: 'A file or a folder of it, shown whole'},
 		],
-		notes: ['Nested repositories and worktrees are included', 'New files count too; ignored ones do not'],
+		notes: ['Nested repositories, worktrees and stages are included', 'New files count too; ignored ones do not'],
 		// It shows files the rules may close to the assistant, which has git of its own.
 		agent: 'deny',
 		async run(args, ctx) {
 			if (args.length > 2) throw commandError('usage', `Usage: ${USAGE}`);
 			const [name, only] = args;
 			let projects: string[];
+			const session = readState(deps.stateFile, deps.layout).session;
 			if (name === undefined) {
-				projects = readState(deps.stateFile, deps.layout).session?.isolated.filter(p => findProject(deps.layout, p)?.files) ?? [];
+				projects = session?.isolated.filter(p => findProject(deps.layout, p)?.files) ?? [];
 				if (projects.length === 0) return ctx.print('No project is isolated; name one: diff <project>');
 			} else {
 				const project = checkName(name);
@@ -169,13 +175,11 @@ export function createDiffCommand(deps: {layout: Layout; stateFile: string; git?
 				projects = [project];
 			}
 			let repos: RepoDiff[] = [];
-			for (const p of projects) repos.push(...(await projectDiffs(git, deps.layout, p)));
+			for (const p of projects) repos.push(...(await projectDiffs(git, deps.layout, p, session?.stages.filter(s => s.project === p) ?? [])));
 			if (only !== undefined) {
 				const want = path.posix.normalize(only).replace(/^\/+|\/+$/g, '');
-				const project = projects[0] as string;
 				repos = repos.map(r => {
-					// In a nested repository the path starts with the repository's own; in a worktree it is the project's.
-					const own = r.label.startsWith(`${project}/`) ? `${r.label.slice(project.length + 1)}/` : '';
+					const own = r.own ?? '';
 					const hit = (f: string) => want === '.' || `${own}${f}` === want || `${own}${f}`.startsWith(`${want}/`);
 					return {label: r.label, files: r.files.filter(f => hit(f.name)), more: 0, ...(r.failed !== undefined && {failed: r.failed})};
 				});

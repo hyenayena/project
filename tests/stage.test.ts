@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {after, describe, it} from 'node:test';
 import {runGit} from '../src/git.js';
@@ -82,14 +82,59 @@ describe('applyStage', () => {
 		rmSync(path.join(web, 'new.txt'));
 	});
 
-	it('refuses a project with uncommitted changes', async () => {
+	it('refuses uncommitted changes the stage would conflict with, and touches nothing', async () => {
 		const web = path.join(layout.workplace, 'web');
 		const stage = await make('web');
 		writeFileSync(path.join(stage.path, 'a.txt'), 'b\n');
-		writeFileSync(path.join(web, 'other.txt'), 'dirty');
-		await assert.rejects(applyStage({layout, stage, git: runGit}), /has uncommitted changes/);
-		rmSync(path.join(web, 'other.txt'));
-		assert.equal(status(web), '');
+		writeFileSync(path.join(web, 'a.txt'), 'mine\n');
+		await assert.rejects(applyStage({layout, stage, git: runGit}), /uncommitted changes that conflict with the stage in a\.txt/);
+		assert.equal(readFileSync(path.join(web, 'a.txt'), 'utf8'), 'mine\n');
+		assert.equal(status(web), ' M a.txt\n');
+		git(web, 'checkout', '--', '.');
+	});
+
+	it('merges stages one after another over uncommitted work, also in the same file', async () => {
+		const many = path.join(layout.workplace, 'many');
+		const lines = Array.from({length: 30}, (_, i) => `line ${i}`);
+		const text = (edits: Record<number, string>) => `${lines.map((l, i) => edits[i] ?? l).join('\n')}\n`;
+		repo(many, {'f.txt': text({}), 'mine.txt': 'm\n'});
+		writeFileSync(path.join(many, 'f.txt'), text({0: 'uncommitted'}));
+		const [one, two] = [await make('many'), await make('many')];
+		assert.equal(readFileSync(path.join(one.path, 'f.txt'), 'utf8'), text({0: 'uncommitted'}));
+		assert.notEqual(one.base, git(many, 'rev-parse', 'HEAD').trim(), 'the stage starts from the uncommitted state');
+		assert.equal((await applyStage({layout, stage: one, git: runGit})).files, 0, 'what the project had is no change of the stage');
+		writeFileSync(path.join(one.path, 'f.txt'), text({0: 'uncommitted', 10: 'one'}));
+		writeFileSync(path.join(two.path, 'f.txt'), text({0: 'uncommitted', 25: 'two'}));
+		writeFileSync(path.join(two.path, 'new.txt'), 'n\n');
+		writeFileSync(path.join(many, 'f.txt'), text({0: 'later'}));
+		writeFileSync(path.join(many, 'mine.txt'), 'staged by the user\n');
+		git(many, 'add', 'mine.txt');
+		for (const stage of [one, two, two]) assert.equal((await applyStage({layout, stage, git: runGit})).repos[0]?.outcome, 'applied');
+		assert.equal(readFileSync(path.join(many, 'f.txt'), 'utf8'), text({0: 'later', 10: 'one', 25: 'two'}));
+		assert.equal(git(many, 'diff', '--cached', '--name-only'), 'mine.txt\n', 'what the user staged stays staged, nothing else is');
+		assert.equal(status(many), ' M f.txt\nM  mine.txt\n?? new.txt\n');
+	});
+
+	it('shares the git objects, leaves out caches and yena\'s own data, and keeps modes and times', async () => {
+		const dir = path.join(layout.workplace, 'lean');
+		repo(dir, {'run.sh': 'x\n', '.gitignore': '.cache/\n.next/\n.yenapi/\n', 'kept/.cache/t.txt': 't\n'.repeat(2)});
+		for (const f of ['.next/a', '.yenapi/key', 'sub/.cache/b']) {
+			mkdirSync(path.dirname(path.join(dir, f)), {recursive: true});
+			writeFileSync(path.join(dir, f), 'x');
+		}
+		git(dir, 'add', '-f', 'kept/.cache/t.txt');
+		if (git(dir, 'status', '--porcelain') !== '') git(dir, 'commit', '-qm', 'tracked cache');
+		chmodSync(path.join(dir, 'run.sh'), 0o755);
+		utimesSync(path.join(dir, 'run.sh'), 1000, 1000);
+		git(dir, 'commit', '-qam', 'mode');
+		const stage = await make('lean');
+		for (const f of ['.next', '.yenapi', 'sub/.cache']) assert.ok(!existsSync(path.join(stage.path, f)), f);
+		assert.ok(existsSync(path.join(stage.path, 'kept/.cache/t.txt')));
+		assert.equal(lstatSync(path.join(stage.path, 'run.sh')).mode & 0o777, 0o755);
+		assert.equal(lstatSync(path.join(stage.path, 'run.sh')).mtimeMs, 1_000_000);
+		assert.equal(git(stage.path, 'log', '--oneline').trim().split('\n').length, git(dir, 'log', '--oneline').trim().split('\n').length);
+		assert.equal(status(stage.path), '');
+		assert.equal(readdirSync(path.join(stage.path, '.git', 'objects')).join(), 'info');
 	});
 
 	it('reports no changes for an untouched stage', async () => {
@@ -168,6 +213,7 @@ describe('scanTree', () => {
 			repos: ['1/2/3/4/5/6', 'modules/a', 'modules/a/inner/deep'],
 			nodeModules: ['lib/node_modules', 'node_modules'],
 			unreadable: [],
+			left: [],
 		});
 	});
 
@@ -248,7 +294,7 @@ describe('nested repositories', () => {
 		const stage = await make('mono');
 		writeFileSync(path.join(stage.path, 'a.txt'), 'outer\n');
 		writeFileSync(path.join(stage.path, 'modules', 'a', 'x.txt'), 'nested\n');
-		writeFileSync(path.join(mono, 'modules', 'a', 'dirty.txt'), 'dirty');
+		writeFileSync(path.join(mono, 'modules', 'a', 'x.txt'), 'dirty\n');
 		await assert.rejects(apply(stage), /modules\/a has uncommitted changes/);
 		assert.equal(readFileSync(path.join(mono, 'a.txt'), 'utf8'), 'a\n');
 		clean();

@@ -1,4 +1,5 @@
-import {appendFile, cp, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink} from 'node:fs/promises';
+import {constants} from 'node:fs';
+import {appendFile, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, symlink, utimes, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import type {Logger} from '../../../src/api.js';
@@ -7,6 +8,8 @@ import {noopLog} from './log.js';
 import {isRelPath, type Layout, MAX_LINKS, MAX_NESTED, type NestedBase, type Session, stageDir, type StageRecord} from './state.js';
 
 const ERR_MAX = 2000;
+
+const names = (out: Buffer): string[] => out.toString('utf8').split('\0').filter(n => n !== '');
 
 const clip = (s: string): string => {
 	const t = s.trim();
@@ -40,39 +43,57 @@ async function requireRepo(git: Git, dir: string, what: string): Promise<void> {
 /** Git worktrees of a project (worktree.ts); not a part of the project, so no scan or stage enters it. */
 export const WORKTREES_DIR = '.yena-worktrees';
 
-export type TreeScan = {repos: string[]; nodeModules: string[]; unreadable: string[]};
+/** What tools make again by themselves: left out of a stage where git ignores it. */
+const CACHES = new Set(['.next', '.nuxt', '.turbo', '.cache', '.parcel-cache', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.phpunit.cache']);
+/** yena's own data in a checkout of yena: private, and written while yena runs. */
+const OWN_DATA = new Set(['.yena', '.yenapi', '.hyena']);
+
+export type TreeScan = {repos: string[]; nodeModules: string[]; unreadable: string[]; left: string[]};
 
 const DENIED = new Set(['EACCES', 'EPERM']);
 export type ScanLimits = {depth: number; folders: number; repos: number; nodeModules: number};
 
+const SCAN_AT_ONCE = 64;
 const SCAN_LIMITS: ScanLimits = {depth: 6, folders: 50_000, repos: MAX_NESTED, nodeModules: MAX_LINKS};
 
 export async function scanTree(root: string, limits: ScanLimits = SCAN_LIMITS): Promise<TreeScan> {
 	const repos: string[] = [];
 	const nodeModules: string[] = [];
 	const unreadable: string[] = [];
+	const left: string[] = [];
 	let level = [''];
 	let visited = 0;
 	for (let depth = 0; level.length > 0; depth++) {
 		const next: string[] = [];
-		for (const rel of level) {
-			if (++visited > limits.folders) throw new Error(`${root} has too many folders to stage`);
-			const dir = path.join(root, rel);
-			const entries = await readdir(dir, {withFileTypes: true}).catch((error: NodeJS.ErrnoException) => {
-				if (rel !== '' && DENIED.has(error.code ?? '')) return undefined;
-				throw new Error(`Cannot read ${dir}: ${error.code ?? 'read failed'}`);
-			});
-			if (!entries) {
-				unreadable.push(rel);
-				continue;
-			}
-			for (const e of entries) {
-				const child = rel === '' ? e.name : `${rel}/${e.name}`;
-				if (e.name === '.git') {
-					if (rel !== '') repos.push(rel);
-				} else if (e.isDirectory() && !(rel === '' && e.name === WORKTREES_DIR)) {
-					if (e.name === 'node_modules') nodeModules.push(child);
-					else if (depth < limits.depth) next.push(child);
+		for (let at = 0; at < level.length; at += SCAN_AT_ONCE) {
+			const part = level.slice(at, at + SCAN_AT_ONCE);
+			visited += part.length;
+			if (visited > limits.folders) throw new Error(`${root} has too many folders to stage`);
+			const read = await Promise.all(
+				part.map(rel =>
+					readdir(path.join(root, rel), {withFileTypes: true}).catch((error: NodeJS.ErrnoException) => {
+						// A folder a running program removed meanwhile.
+						if (rel !== '' && error.code === 'ENOENT') return [];
+						if (rel !== '' && DENIED.has(error.code ?? '')) return undefined;
+						throw new Error(`Cannot read ${path.join(root, rel)}: ${error.code ?? 'read failed'}`);
+					}),
+				),
+			);
+			for (const [i, entries] of read.entries()) {
+				const rel = part[i] as string;
+				if (!entries) {
+					unreadable.push(rel);
+					continue;
+				}
+				for (const e of entries) {
+					const child = rel === '' ? e.name : `${rel}/${e.name}`;
+					if (e.name === '.git') {
+						if (rel !== '') repos.push(rel);
+					} else if (e.isDirectory() && !(rel === '' && e.name === WORKTREES_DIR)) {
+						if (e.name === 'node_modules') nodeModules.push(child);
+						else if (CACHES.has(e.name) || (rel === '' && OWN_DATA.has(e.name))) left.push(child);
+						else if (depth < limits.depth) next.push(child);
+					}
 				}
 			}
 			if (repos.length > limits.repos) throw new Error(`${root} has too many nested repositories to stage`);
@@ -80,7 +101,7 @@ export async function scanTree(root: string, limits: ScanLimits = SCAN_LIMITS): 
 		}
 		level = next;
 	}
-	return {repos: repos.sort(), nodeModules: nodeModules.sort(), unreadable: unreadable.sort()};
+	return {repos: repos.sort(), nodeModules: nodeModules.sort(), unreadable: unreadable.sort(), left: left.sort()};
 }
 
 async function insideDir(root: string, rel: string): Promise<string> {
@@ -113,6 +134,91 @@ const literalExcludes = (paths: string[]): string[] => paths.map(p => `:(exclude
 
 const excludeLine = (rel: string): string => `/${rel.replace(/[\\*?[\] ]/g, '\\$&')}\n`;
 
+/** Which of the folders git ignores whole (none of their files tracked); outside a repository, all of them. */
+async function ignoredWhole(git: Git, src: string, rels: string[], repos: string[], outerRepo: boolean): Promise<Set<string>> {
+	const out = new Set<string>();
+	const byRepo = new Map<string, string[]>();
+	for (const rel of rels) {
+		const own = owner(rel, repos);
+		if (own === '' && !outerRepo) out.add(rel);
+		else byRepo.set(own, [...(byRepo.get(own) ?? []), rel]);
+	}
+	for (const [own, list] of byRepo) {
+		const dir = path.join(src, own);
+		const subs = list.map(rel => relTo(own, rel));
+		const ignored = await git(dir, ['check-ignore', '-z', '--stdin'], {input: Buffer.from(subs.join('\0'))});
+		if (ignored.code !== 0 && ignored.code !== 1) throw new Error(`git check-ignore failed in ${dir}: ${clip(ignored.stderr)}`);
+		const hit = new Set(names(ignored.stdout));
+		const tracked = await git(dir, ['ls-files', '-z', '--', ...subs.map(s => `:(literal)${s}`)]);
+		if (tracked.code !== 0) throw new Error(`git ls-files failed in ${dir}: ${clip(tracked.stderr)}`);
+		const files = names(tracked.stdout);
+		for (const [i, sub] of subs.entries()) if (hit.has(sub) && !files.some(f => f === sub || f.startsWith(`${sub}/`))) out.add(list[i] as string);
+	}
+	return out;
+}
+
+/** A stage reads the project's git objects where they are instead of copying them, when the project keeps them itself. */
+async function sharesObjects(repo: string): Promise<boolean> {
+	const objects = path.join(repo, '.git', 'objects');
+	if (!(await isDir(path.join(repo, '.git'))) || !(await isDir(objects)) || /[\r\n"]/.test(objects)) return false;
+	return (await lstat(path.join(objects, 'info', 'alternates')).catch(() => undefined)) === undefined;
+}
+
+const COPY_AT_ONCE = 16;
+
+async function copyTree(src: string, dst: string, skipped: ReadonlySet<string>): Promise<void> {
+	const todo: Array<() => Promise<void>> = [];
+	const gone = (error: NodeJS.ErrnoException): undefined => {
+		if (error.code === 'ENOENT') return undefined;
+		throw error;
+	};
+	const copy = async (from: string, to: string): Promise<void> => {
+		const st = await lstat(from).catch(gone);
+		if (!st) return;
+		if (st.isDirectory()) {
+			await mkdir(to, {mode: (st.mode & 0o777) | 0o700});
+			for (const name of (await readdir(from).catch(gone)) ?? []) {
+				const child = path.join(from, name);
+				if (!skipped.has(child)) todo.push(() => copy(child, path.join(to, name)));
+			}
+		} else if (st.isSymbolicLink()) await symlink(await readlink(from), to);
+		else if (st.isFile()) {
+			await copyFile(from, to, constants.COPYFILE_EXCL).then(() => utimes(to, st.atime, st.mtime), gone);
+		}
+		// Sockets and pipes belong to a running program.
+	};
+	await copy(src, dst);
+	while (todo.length > 0) {
+		// The last ones first: the list stays short, as in a walk into the depth.
+		await Promise.all(todo.splice(-COPY_AT_ONCE).map(run => run()));
+	}
+}
+
+/** The state the stage starts from: the commit, or with uncommitted changes in it their tree, so only what is changed in the stage is applied. */
+async function snapshot(git: Git, dir: string, base: string | null, inner: string[]): Promise<string | null> {
+	if (!(await isDir(path.join(dir, '.git')))) return base;
+	const spec = ['--', '.', ...literalExcludes(inner)];
+	const status = await git(dir, ['status', '--porcelain', '--untracked-files=normal', ...spec]);
+	if (status.code !== 0) throw new Error(`git status failed in ${dir}: ${clip(status.stderr)}`);
+	if (status.stdout.length === 0) return base;
+	const tmp = await mkdtemp(path.join(tmpdir(), 'yena-project-'));
+	try {
+		const index = path.join(tmp, 'index');
+		await copyFile(path.join(dir, '.git', 'index'), index).catch(() => {});
+		const env = {GIT_INDEX_FILE: index};
+		const add = await git(dir, ['-c', 'advice.addEmbeddedRepo=false', 'add', '-A'], {env});
+		if (add.code !== 0) throw new Error(`git add failed in ${dir}: ${clip(add.stderr)}`);
+		const tree = await git(dir, ['write-tree'], {env});
+		// A merge in progress has no tree: the stage's changes are then counted from the commit.
+		if (tree.code !== 0) return base;
+		const sha = tree.stdout.toString('utf8').trim();
+		await git(dir, ['update-ref', 'refs/yena/stage-base', sha]);
+		return sha;
+	} finally {
+		await rm(tmp, {recursive: true, force: true}).catch(() => {});
+	}
+}
+
 export async function makeStage(p: {layout: Layout; session: Session; project: string; id: number; git: Git; log?: Logger}): Promise<StageRecord> {
 	const {git} = p;
 	const log = p.log ?? noopLog;
@@ -136,21 +242,9 @@ export async function makeStage(p: {layout: Layout; session: Session; project: s
 	const repoPaths = nested.map(n => n.path);
 	const outerRepo = base !== null || (await isTopLevel(git, src));
 
-	const links: string[] = [];
-	for (const rel of scan.nodeModules) {
-		const own = owner(rel, repoPaths);
-		if (own !== '' || outerRepo) {
-			const dir = path.join(src, own);
-			const sub = relTo(own, rel);
-			const ignored = await git(dir, ['check-ignore', '-q', '--', sub]);
-			if (ignored.code === 1) continue;
-			if (ignored.code !== 0) throw new Error(`git check-ignore failed in ${dir}: ${clip(ignored.stderr)}`);
-			const tracked = await git(dir, ['ls-files', '-z', '--', `:(literal)${sub}`]);
-			if (tracked.code !== 0) throw new Error(`git ls-files failed in ${dir}: ${clip(tracked.stderr)}`);
-			if (tracked.stdout.length > 0) continue;
-		}
-		links.push(rel);
-	}
+	const disposable = await ignoredWhole(git, src, [...scan.nodeModules, ...scan.left], repoPaths, outerRepo);
+	const links = scan.nodeModules.filter(rel => disposable.has(rel));
+	const left = scan.left.filter(rel => disposable.has(rel) && (outerRepo || owner(rel, repoPaths) !== ''));
 	// A folder yena may not read stays out of the stage; only an ignored one, so the stage's diff never reads it as deleted.
 	for (const rel of scan.unreadable) {
 		const own = owner(rel, repoPaths);
@@ -161,16 +255,16 @@ export async function makeStage(p: {layout: Layout; session: Session; project: s
 	if (![...repoPaths, ...links].every(isRelPath)) throw new Error(`${src} has a path that cannot be staged`);
 
 	const linkAbs = new Set(links.map(rel => path.join(src, rel)));
-	const skipped = new Set([path.join(src, WORKTREES_DIR), ...linkAbs, ...scan.unreadable.map(rel => path.join(src, rel))]);
+	const skipped = new Set([path.join(src, WORKTREES_DIR), ...linkAbs, ...[...scan.unreadable, ...left].map(rel => path.join(src, rel))]);
+	const shared: string[] = [];
+	for (const rel of [...(outerRepo ? [''] : []), ...repoPaths]) if (await sharesObjects(path.join(src, rel))) shared.push(path.join(rel, '.git', 'objects'));
+	for (const rel of shared) skipped.add(path.join(src, rel));
 	try {
-		await cp(src, dst, {
-			recursive: true,
-			verbatimSymlinks: true,
-			errorOnExist: true,
-			force: false,
-			preserveTimestamps: true,
-			filter: s => !skipped.has(s),
-		});
+		await copyTree(src, dst, skipped);
+		for (const rel of shared) {
+			await mkdir(path.join(dst, rel, 'info'), {recursive: true});
+			await writeFile(path.join(dst, rel, 'info', 'alternates'), `${path.join(src, rel)}\n`);
+		}
 	} catch (error) {
 		await rm(dst, {recursive: true, force: true}).catch(() => {});
 		throw new Error(`Cannot copy ${src} to ${dst}: ${(error as NodeJS.ErrnoException).code ?? 'copy failed'}`);
@@ -187,11 +281,16 @@ export async function makeStage(p: {layout: Layout; session: Session; project: s
 			const old = await readFile(file, 'utf8').catch(() => '');
 			await appendFile(file, `${old !== '' && !old.endsWith('\n') ? '\n' : ''}${excludeLine(relTo(own, rel))}`);
 		}
+		const from = outerRepo ? await snapshot(git, dst, base, repoPaths) : base;
+		for (const n of nested) {
+			const inner = repoPaths.filter(x => x.startsWith(`${n.path}/`)).map(x => relTo(n.path, x));
+			n.base = await snapshot(git, path.join(dst, n.path), n.base, inner);
+		}
+		return {project: p.project, id: p.id, path: dst, base: from, nested, links};
 	} catch (error) {
 		await rm(dst, {recursive: true, force: true}).catch(() => {});
 		throw error;
 	}
-	return {project: p.project, id: p.id, path: dst, base, nested, links};
 }
 
 export type RepoResult = {
@@ -208,7 +307,10 @@ export type ApplyResult = {
 	legacyNested: boolean;
 };
 
-async function stagePatch(git: Git, dir: string, base: string | null, excludes: string[], tmp: string, name: string): Promise<Buffer> {
+/** `files`: every path the patch touches, both names of a renamed file; `before`: the blobs it starts from. */
+type StagePatch = {patch: Buffer; files: string[]; before: string[]};
+
+async function stagePatch(git: Git, dir: string, base: string | null, excludes: string[], tmp: string, name: string): Promise<StagePatch> {
 	let from = base ?? (await head(git, dir));
 	if (from === null) {
 		const empty = await git(dir, ['hash-object', '-t', 'tree', '/dev/null']);
@@ -230,10 +332,21 @@ async function stagePatch(git: Git, dir: string, base: string | null, excludes: 
 		{env},
 	);
 	if (diff.code !== 0) throw new Error(`git diff failed in ${dir}: ${clip(diff.stderr)}`);
-	return diff.stdout;
+	if (diff.stdout.length === 0) return {patch: diff.stdout, files: [], before: []};
+	const raw = await git(dir, ['diff', '--cached', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-relative', from, ...spec], {env});
+	if (raw.code !== 0) throw new Error(`git diff failed in ${dir}: ${clip(raw.stderr)}`);
+	const files: string[] = [];
+	const before: string[] = [];
+	const parts = names(raw.stdout);
+	for (let i = 0; i + 1 < parts.length; i += 2) {
+		const [mode, , sha] = (parts[i] as string).split(' ');
+		files.push(parts[i + 1] as string);
+		if (sha !== undefined && !/^0+$/.test(sha) && mode !== ':160000') before.push(sha);
+	}
+	return {patch: diff.stdout, files, before};
 }
 
-type Planned = {repo: string; base: string | null; inner: string[]; excludes: string[]; patch: Buffer; files: number};
+type Planned = {repo: string; base: string | null; inner: string[]; excludes: string[]; patch: Buffer; files: number; paths: string[]; before: string[]; dirty: string[]};
 
 export async function applyStage(p: {layout: Layout; stage: StageRecord; git: Git}): Promise<ApplyResult> {
 	const {git, stage} = p;
@@ -283,36 +396,50 @@ export async function applyStage(p: {layout: Layout; stage: StageRecord; git: Gi
 			excludes: [...inner, ...owned].map(x => relTo(r.repo, x)),
 			patch: Buffer.alloc(0),
 			files: 0,
+			paths: [],
+			before: [],
+			dirty: [],
 		};
 	});
 
 	const tmp = await mkdtemp(path.join(tmpdir(), 'yena-project-'));
+	const targets = new Map<string, string>();
 	try {
 		for (const [i, plan] of plans.entries()) {
-			plan.patch = await stagePatch(git, path.join(stage.path, plan.repo), plan.base, plan.excludes, tmp, String(i));
+			const made = await stagePatch(git, path.join(stage.path, plan.repo), plan.base, plan.excludes, tmp, String(i));
+			plan.patch = made.patch;
+			plan.paths = made.files;
+			plan.before = made.before;
 			plan.files = (plan.patch.toString('latin1').match(/^diff --git /gm) ?? []).length;
 		}
+		const problems: string[] = [];
+		for (const [i, plan] of plans.entries()) {
+			if (plan.files === 0) continue;
+			try {
+				const target = plan.repo === '' ? project : await insideDir(project, plan.repo);
+				await requireRepo(git, target, plan.repo === '' ? 'project' : 'project repository');
+				const status = await git(target, ['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all', '--', '.', ...literalExcludes(plan.inner)]);
+				if (status.code !== 0) throw new Error(`git status failed in ${target}: ${clip(status.stderr)}`);
+				const touched = new Set(plan.paths);
+				const changed = names(status.stdout).map(l => ({state: l.slice(0, 2), file: l.slice(3)}));
+				const unmerged = changed.filter(c => /U|AA|DD/.test(c.state)).map(c => c.file);
+				if (unmerged.length > 0) throw new Error(`${target} has unresolved conflicts in ${shown(unmerged)}; resolve them before applying a stage`);
+				plan.dirty = changed.map(c => c.file).filter(f => touched.has(f));
+				await bringBlobs(git, path.join(stage.path, plan.repo), target, plan.before);
+				if (plan.dirty.length > 0) {
+					const lost = await wouldConflict(git, target, plan, path.join(tmp, `target-${i}`));
+					if (lost.length > 0) throw new Error(`${target} has uncommitted changes that conflict with the stage in ${shown(lost)}; commit or stash them before applying it`);
+				}
+				targets.set(plan.repo, target);
+			} catch (error) {
+				problems.push((error as Error).message);
+			}
+		}
+		if (problems.length === 1) throw new Error(problems[0]);
+		if (problems.length > 1) throw new Error(`Stage ${stage.id} was not applied; nothing was changed:\n${problems.map(m => `  ${m}`).join('\n')}`);
 	} finally {
 		await rm(tmp, {recursive: true, force: true}).catch(() => {});
 	}
-
-	const changed = plans.filter(x => x.files > 0);
-	const targets = new Map<string, string>();
-	const problems: string[] = [];
-	for (const plan of changed) {
-		try {
-			const target = plan.repo === '' ? project : await insideDir(project, plan.repo);
-			await requireRepo(git, target, plan.repo === '' ? 'project' : 'project repository');
-			const status = await git(target, ['status', '--porcelain', '--untracked-files=all', '--', '.', ...literalExcludes(plan.inner)]);
-			if (status.code !== 0) throw new Error(`git status failed in ${target}: ${clip(status.stderr)}`);
-			if (status.stdout.length > 0) throw new Error(`${target} has uncommitted changes; commit or stash them before applying a stage`);
-			targets.set(plan.repo, target);
-		} catch (error) {
-			problems.push((error as Error).message);
-		}
-	}
-	if (problems.length === 1) throw new Error(problems[0]);
-	if (problems.length > 1) throw new Error(`Stage ${stage.id} was not applied; nothing was changed:\n${problems.map(m => `  ${m}`).join('\n')}`);
 
 	const repos: RepoResult[] = [];
 	for (const plan of plans) {
@@ -321,20 +448,64 @@ export async function applyStage(p: {layout: Layout; stage: StageRecord; git: Gi
 			repos.push({repo: plan.repo, files: 0, outcome: 'unchanged'});
 			continue;
 		}
-		repos.push({repo: plan.repo, files: plan.files, ...(await applyPatch(git, target, plan.patch))});
+		repos.push({repo: plan.repo, files: plan.files, ...(await applyPatch(git, target, plan))});
 	}
 	return {files: repos.reduce((n, r) => n + r.files, 0), repos, legacy, legacyNested};
 }
 
-async function applyPatch(git: Git, target: string, patch: Buffer): Promise<Pick<RepoResult, 'outcome' | 'detail'>> {
+const shown = (files: string[]): string => `${files.slice(0, 10).join(', ')}${files.length > 10 ? ` and ${files.length - 10} more` : ''}`;
+
+const LITERAL = {GIT_LITERAL_PATHSPECS: '1'};
+const FROM_STDIN = ['--pathspec-from-file=-', '--pathspec-file-nul'];
+const pathList = (files: string[]): Buffer => Buffer.from(files.join('\0'));
+
+/** The patch's old versions the project does not have (the stage began with uncommitted changes): a three-way merge needs them. */
+async function bringBlobs(git: Git, from: string, to: string, shas: string[]): Promise<void> {
+	if (shas.length === 0) return;
+	const have = await git(to, ['cat-file', '--batch-check'], {input: Buffer.from(`${shas.join('\n')}\n`)});
+	for (const line of have.stdout.toString('utf8').split('\n')) {
+		const sha = /^([0-9a-f]+) missing$/.exec(line)?.[1];
+		if (sha === undefined) continue;
+		const blob = await git(from, ['cat-file', 'blob', sha]);
+		if (blob.code === 0) await git(to, ['hash-object', '-w', '--stdin'], {input: blob.stdout});
+	}
+}
+
+const unmergedIn = async (git: Git, target: string, env: Record<string, string> = {}): Promise<string[]> => {
+	const r = await git(target, ['diff', '--cached', '--name-only', '--diff-filter=U', '-z'], {env});
+	return r.code === 0 ? names(r.stdout) : [];
+};
+
+/** Tries the patch in an index of its own; gives the files with uncommitted changes it would leave in conflict. */
+async function wouldConflict(git: Git, target: string, plan: Planned, index: string): Promise<string[]> {
+	const gitDir = (await git(target, ['rev-parse', '--absolute-git-dir'])).stdout.toString('utf8').trim();
+	await copyFile(path.join(gitDir, 'index'), index).catch(() => {});
+	const env = {GIT_INDEX_FILE: index};
+	const add = await git(target, ['add', '-A', ...FROM_STDIN], {input: pathList(plan.dirty), env: {...env, ...LITERAL}});
+	if (add.code !== 0) throw new Error(`git add failed in ${target}: ${clip(add.stderr)}`);
+	const apply = await git(target, ['apply', '--3way', '--cached', '--whitespace=nowarn', '-'], {input: plan.patch, env});
+	if (apply.code === 0) return [];
+	const unmerged = await unmergedIn(git, target, env);
+	if (unmerged.length === 0) return plan.dirty;
+	const dirty = new Set(plan.dirty);
+	return unmerged.filter(f => dirty.has(f));
+}
+
+async function applyPatch(git: Git, target: string, plan: Planned): Promise<Pick<RepoResult, 'outcome' | 'detail'>> {
+	const unstage = async (files: string[]): Promise<void> => {
+		if (files.length > 0) await git(target, ['reset', '--quiet', ...FROM_STDIN], {input: pathList(files), env: LITERAL});
+	};
 	try {
-		const apply = await git(target, ['apply', '--3way', '--whitespace=nowarn', '-'], {input: patch});
+		// A three-way merge takes the project's side from the index, so the uncommitted versions go there for the time of it.
+		if (plan.dirty.length > 0) await git(target, ['add', '-A', ...FROM_STDIN], {input: pathList(plan.dirty), env: LITERAL});
+		const apply = await git(target, ['apply', '--3way', '--whitespace=nowarn', '-'], {input: plan.patch});
 		if (apply.code !== 0) {
-			const unmerged = await git(target, ['diff', '--name-only', '--diff-filter=U']);
-			if (unmerged.code === 0 && unmerged.stdout.length > 0) return {outcome: 'conflicts', detail: oneLine(unmerged.stdout.toString('utf8'))};
+			const unmerged = await unmergedIn(git, target);
+			await unstage(plan.paths.filter(f => !unmerged.includes(f)));
+			if (unmerged.length > 0) return {outcome: 'conflicts', detail: unmerged.join(', ')};
 			return {outcome: 'failed', detail: oneLine(apply.stderr)};
 		}
-		await git(target, ['reset', '--quiet']);
+		await unstage(plan.paths);
 		return {outcome: 'applied'};
 	} catch (error) {
 		return {outcome: 'failed', detail: clip((error as Error).message)};

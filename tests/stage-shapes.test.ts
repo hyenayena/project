@@ -100,12 +100,12 @@ describe('a workplace project shaped like yena', () => {
 		writeFileSync(path.join(stage.path, 'src', 'cli.ts'), 'x\n');
 		writeFileSync(path.join(stage.path, 'modules', 'core', 'src', 'index.ts'), 'x\n');
 		writeFileSync(path.join(stage.path, 'modules', 'claude', 'src', 'index.ts'), 'x\n');
-		writeFileSync(path.join(yena, 'modules', 'core', 'dirty'), 'd');
-		writeFileSync(path.join(yena, 'modules', 'claude', 'dirty'), 'd');
+		const files = ['core', 'claude'].map(m => path.join(yena, 'modules', m, 'src', 'index.ts'));
+		const before = files.map(f => readFileSync(f, 'utf8'));
+		for (const f of files) writeFileSync(f, 'dirty\n');
 		await assert.rejects(apply(stage), (e: Error) => /nothing was changed/.test(e.message) && /modules\/core/.test(e.message) && /modules\/claude/.test(e.message));
 		assert.equal(readFileSync(path.join(yena, 'src', 'cli.ts'), 'utf8'), 'cli\n');
-		rmSync(path.join(yena, 'modules', 'core', 'dirty'));
-		rmSync(path.join(yena, 'modules', 'claude', 'dirty'));
+		for (const [i, f] of files.entries()) writeFileSync(f, before[i]!);
 	});
 
 	it('refuses a stage repository reached through a symlink named like a module', async () => {

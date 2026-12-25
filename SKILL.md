@@ -22,15 +22,19 @@ work session: use the console tool.
 ## Several versions side by side
 | | Worktree | Stage |
 |---|---|---|
-| Make | `project worktree add <project> <branch> [--from <commit>]` | `project stage make <project>` |
+| Make | `project worktree add <project> <branch> [--from <commit>]` | `project stage make <project> [<count>]` |
 | What | a git worktree on its own branch, in `/workplace/<project>/.yena-worktrees/<branch>` | a full copy with uncommitted changes and nested repositories, in `/stage/…` |
-| Bring back | commit there; merge with git | `project stage apply <project> <id>`: uncommitted changes in the project |
+| Bring back | commit there; merge with git | `project stage apply <project> <id>…`: uncommitted changes in the project |
 | After `project finish` | stays | is deleted |
 
 - Prefer a worktree for a branch; take a stage for an attempt to throw away, or when nested repositories matter.
 - Both commands print the path. `project worktree list`; `project worktree remove <project> <branch>` keeps the branch and
   refuses uncommitted changes. `--force` loses them, so ask first.
-- `stage apply` needs the project isolated and clean. On a conflict it leaves markers and names the files.
+- **Agents that change one project at the same time** get a stage each: make them in one call with a count, give every agent
+  its path, then apply all the ids together.
+- `stage apply` needs the project isolated. Uncommitted changes in it may stay and are merged; it refuses a stage that would
+  conflict with them. A conflict with committed work leaves markers and names the files.
+- `project stage remove <project> <id>…` deletes stages, applied or not.
 - `node_modules` in both is a link to the project's own: do not install packages there.
 
 ## Other

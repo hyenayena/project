@@ -6,7 +6,7 @@ import {type Git, runGit} from './git.js';
 import {noopLog} from './log.js';
 import {findProject, listProjects} from './projects.js';
 import {ensureProjectRules, readProjectRules} from './rules-store.js';
-import {checkName, isName, type Layout, newSessionId, type ProjectState, readState, type Session, STATE_FILE, writeState} from './state.js';
+import {checkName, isName, type Layout, newSessionId, type ProjectState, readState, type Session, STATE_FILE, type StageRecord, writeState} from './state.js';
 import {addWorktree, listWorktrees, removeWorktree} from './worktree.js';
 import {applyStage, makeStage, removeStage} from './stage.js';
 
@@ -18,7 +18,8 @@ export type ProjectDeps = {
 	now?: () => Date;
 };
 
-const LINE = 'project list | new <project> | isolate <project>… | rules [<project>] | stage make <project> | stage apply <project> <stageid> | worktree add|list|remove | finish';
+const STAGES_AT_ONCE = 8;
+const LINE = 'project list | new <project> | isolate <project>… | rules [<project>] | stage make|apply|remove <project> … | worktree add|list|remove | finish';
 const USAGE = 'project <subcommand>';
 const PROJECT = {name: 'project', description: 'A project in the workplace or a docs-only one'};
 
@@ -41,22 +42,31 @@ const subcommands: Subcommand[] = [
 	{
 		name: 'stage',
 		usage: 'project stage <subcommand>',
-		description: 'Make a stage copy of a project or apply its changes',
-		args: [{name: 'subcommand', description: 'make or apply'}],
+		description: 'Copies of a project for parallel work (an agent in each), and their changes back into it',
+		args: [{name: 'subcommand', description: 'make, apply or remove'}],
 		agent: 'confirm',
 		subcommands: [
 			{
 				name: 'make',
-				usage: 'project stage make <project>',
-				description: 'Copy a project into a new stage; prints the stage path',
-				args: [PROJECT],
-				agent: 'confirm',
+				usage: 'project stage make <project> [<count>]',
+				description: 'Copy a project into a new stage, or several; prints the path of each',
+				args: [PROJECT, {name: 'count', description: `How many stages, up to ${STAGES_AT_ONCE}; one without it`}],
+				// Only a new copy; it is writable only when the user has isolated the project.
+				agent: 'safe',
 			},
 			{
 				name: 'apply',
-				usage: 'project stage apply <project> <stageid>',
-				description: "Move a stage's changes into the project (as uncommitted changes)",
-				args: [PROJECT, {name: 'stageid', description: 'The stage, as project list shows it'}],
+				usage: 'project stage apply <project> <stageid>…',
+				description: "Merge the changes of stages into the project (as uncommitted changes), one after another",
+				args: [PROJECT, {name: 'stageid', description: 'The stages, as project list shows them'}],
+				agent: 'confirm',
+			},
+			{
+				name: 'remove',
+				aliases: ['rm'],
+				usage: 'project stage remove <project> <stageid>…',
+				description: 'Delete stages; changes not applied are lost',
+				args: [PROJECT, {name: 'stageid', description: 'The stages, as project list shows them'}],
 				agent: 'confirm',
 			},
 		],
@@ -223,11 +233,18 @@ export function createProjectCommand(deps: ProjectDeps): Command {
 		].join('\n');
 	};
 
-	const stageMake = async (name: string): Promise<string> => {
+	const stageMake = async (name: string, rawCount = '1'): Promise<string> => {
 		const project = checkName(name);
+		if (!/^[1-9]$/.test(rawCount) || Number(rawCount) > STAGES_AT_ONCE) throw commandError('invalid', `The count must be a number from 1 to ${STAGES_AT_ONCE}`);
 		const info = findProject(layout, project);
 		if (!info) throw commandError('not-found', `Unknown project: ${project}. Run "project list"`);
 		if (!info.files) throw commandError('invalid', `${project} has docs only, nothing to stage`);
+		const paths: string[] = [];
+		for (let i = 0; i < Number(rawCount); i++) paths.push(await stageOne(project));
+		return paths.join('\n');
+	};
+
+	const stageOne = async (project: string): Promise<string> => {
 		const state = load();
 		const s = startSession(state);
 		const id = s.nextStage;
@@ -242,14 +259,35 @@ export function createProjectCommand(deps: ProjectDeps): Command {
 		return record.path;
 	};
 
-	const stageApply = async (name: string, rawId: string): Promise<string> => {
+	const findStages = (state: ProjectState, project: string, rawIds: string[]): {session: Session; stages: StageRecord[]} => {
+		const stages = [...new Set(rawIds)].map(rawId => {
+			if (!/^[1-9][0-9]{0,8}$/.test(rawId)) throw commandError('invalid', 'The stage id must be a number');
+			const stage = state.session?.stages.find(x => x.project === project && x.id === Number(rawId));
+			if (!stage) throw commandError('not-found', `No stage ${rawId} of ${project} in this work session. Run "project list"`);
+			return stage;
+		});
+		return {session: state.session as Session, stages};
+	};
+
+	const stageApply = async (name: string, rawIds: string[]): Promise<string> => {
 		const project = checkName(name);
-		if (!/^[1-9][0-9]{0,8}$/.test(rawId)) throw commandError('invalid', 'The stage id must be a number');
-		const id = Number(rawId);
-		const s = load().session;
-		const stage = s?.stages.find(x => x.project === project && x.id === id);
-		if (!s || !stage) throw commandError('not-found', `No stage ${id} of ${project} in this work session. Run "project list"`);
+		const {session: s, stages} = findStages(load(), project, rawIds);
 		if (!s.isolated.includes(project)) throw commandError('not-isolated', `${project} is read-only; run "project isolate ${project}" first`);
+		const done: string[] = [];
+		for (const [i, stage] of stages.entries()) {
+			try {
+				done.push(await applyOne(project, stage));
+			} catch (error) {
+				const rest = stages.slice(i + 1).map(x => x.id);
+				if (stages.length === 1) throw error;
+				throw new Error([...done, (error as Error).message, ...(rest.length > 0 ? [`Not tried: ${rest.join(', ')}.`] : [])].join('\n'));
+			}
+		}
+		return done.join('\n');
+	};
+
+	const applyOne = async (project: string, stage: StageRecord): Promise<string> => {
+		const {id} = stage;
 		const result = await applyStage({layout, stage, git});
 		const changed = result.repos.filter(r => r.outcome !== 'unchanged');
 		const conflicts = changed.filter(r => r.outcome === 'conflicts').length;
@@ -273,6 +311,19 @@ export function createProjectCommand(deps: ProjectDeps): Command {
 		const report = [`Applied stage ${id} to ${target}:`, ...lines, ...note, 'Left uncommitted. The stage is kept.'].join('\n');
 		if (conflicts > 0 || failed > 0) throw new Error(report);
 		return report;
+	};
+
+	const stageRemove = async (name: string, rawIds: string[]): Promise<string> => {
+		const project = checkName(name);
+		const state = load();
+		const {session, stages} = findStages(state, project, rawIds);
+		for (const stage of stages) {
+			await removeStage(layout, session.id, stage);
+			session.stages = session.stages.filter(x => x !== stage);
+			save(state);
+		}
+		log.info('stages removed', {count: stages.length});
+		return `Removed ${stages.length === 1 ? 'stage' : 'stages'} ${stages.map(x => x.id).join(', ')} of ${project}.`;
 	};
 
 	const isolatedProject = (name: string | undefined): string => {
@@ -345,7 +396,7 @@ export function createProjectCommand(deps: ProjectDeps): Command {
 		description: 'Projects in the workplace: isolate them for writing, stage copies',
 		usage: USAGE,
 		args: [{name: 'subcommand', description: 'What to do; see the subcommands'}],
-		notes: ['Every project is read-only until it is isolated'],
+		notes: ['Every project is read-only until it is isolated', 'Agents that change one project at the same time: a stage for each ("project stage make <project> <count>"), then "project stage apply" with their ids'],
 		agent: 'confirm',
 		subcommands,
 		async run(args, ctx) {
@@ -371,9 +422,10 @@ export function createProjectCommand(deps: ProjectDeps): Command {
 					return;
 				case 'stage': {
 					const [action, ...more] = rest;
-					if (action === 'make' && more.length === 1) ctx.print(await serial(() => stageMake(more[0] as string)));
-					else if (action === 'apply' && more.length === 2) ctx.print(await serial(() => stageApply(more[0] as string, more[1] as string)));
-					else throw commandError('usage', 'Usage: project stage make <project> | project stage apply <project> <stageid>');
+					if (action === 'make' && (more.length === 1 || more.length === 2)) ctx.print(await serial(() => stageMake(more[0] as string, more[1])));
+					else if (action === 'apply' && more.length >= 2) ctx.print(await serial(() => stageApply(more[0] as string, more.slice(1))));
+					else if ((action === 'remove' || action === 'rm') && more.length >= 2) ctx.print(await serial(() => stageRemove(more[0] as string, more.slice(1))));
+					else throw commandError('usage', 'Usage: project stage make <project> [<count>] | project stage apply <project> <stageid>… | project stage remove <project> <stageid>…');
 					return;
 				}
 				case 'worktree':

@@ -34,7 +34,7 @@ Lets yena work on projects other than itself, without touching the ones a change
 
 1. **Settle which projects a change touches.** The user says so, or the chat asks, unless it is obvious.
 2. **`project isolate <name>…`** exactly those.
-3. **Work.** For parallel work on one project (e.g. different branches) use stages, applied back one at a time, or worktrees.
+3. **Work.** For parallel work on one project (e.g. different branches) use stages (one for each agent that changes it), merged back with `stage apply`, or worktrees.
 4. **`project finish`** when the work is done.
 
 The details are in the md hub (`CLAUDE.md`).
@@ -59,8 +59,9 @@ The work session is not tied to a chat: it survives new chats and yena restarts.
 
 | Command | Assistant | What it does |
 |---|---|---|
-| `project stage make <name>` | confirm | Copies the project folder into a new stage and prints only its absolute path |
-| `project stage apply <name> <stageid>` | confirm | Moves the stage's changes into `/workplace/<name>` as uncommitted changes; the stage is kept |
+| `project stage make <name> [<count>]` | safe | Copies the project folder into a new stage, or up to 8, and prints only their absolute paths, one a line |
+| `project stage apply <name> <stageid>…` | confirm | Merges the stages' changes into `/workplace/<name>` as uncommitted changes, one after another, up to the first that fails; the stages are kept |
+| `project stage remove <name> <stageid>…` | confirm | Deletes stages; what was not applied is lost |
 | `project worktree add <name> <worktree> [--from <commit>]` | confirm | Makes a git worktree of an isolated project in `/workplace/<name>/.yena-worktrees/<worktree>`, on the branch of the same name (a new one unless it exists), and prints its path |
 | `project worktree list [<name>]` | safe | The worktrees with their branches |
 | `project worktree remove <name> <worktree> [--force]` | confirm | Deletes the worktree's folder; the branch and its commits stay. Refuses uncommitted changes without `--force` |
@@ -69,7 +70,7 @@ The work session is not tied to a chat: it survives new chats and yena restarts.
 
 | Command | Assistant | What it does |
 |---|---|---|
-| `diff [<name>] [<path>]` | deny | Every uncommitted change of the isolated projects, or of one: tracked and new files, nested repositories and worktrees, up to 60 lines a file (a `<path>` shows it whole). Only the user: it shows files the rules may close to the assistant |
+| `diff [<name>] [<path>]` | deny | Every uncommitted change of the isolated projects, or of one: tracked and new files, nested repositories, worktrees and stages (against what each started from), up to 60 lines a file (a `<path>` shows it whole). Only the user: it shows files the rules may close to the assistant |
 
 ## Code
 
