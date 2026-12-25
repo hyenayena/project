@@ -1,106 +1,88 @@
 # project
 
-Project management for yena, as a plugin (depends on `md`). yena can change its own code; this module lets it work on other projects too, without touching the ones a change is not about.
+Lets yena work on projects other than itself, without touching the ones a change is not about. Every project is read-only until you isolate it for the work session.
 
-- Projects are folders mounted in `/workplace/<name>` (compose: `${YENA_WORKPLACE:-./workplace}:/workplace`).
-- Each project's docs live in the md hub at `<YENA_DATA>/md/projects/<name>/`. A project may have docs only, with no folder in `/workplace`.
-- Stages are copies of a project in `/stage/<name>-stage-<session>-<id>` (inside the container only).
-- **Every project, its docs and its stages are read-only by default.** `isolate` makes chosen projects writable for the work session.
+| | |
+|---|---|
+| Category | `dev` |
+| Commands | `project`, `diff` |
+| Depends on | `core`, `md` (`hubDirFor`); `git` on `PATH` |
+| Data | `<YENA_DATA>/project/`: `state.json` (the work session) and `rules/` |
+| Not exported | `state.json` (this machine's work session: isolated projects and stage paths) |
+| For other modules | `src/public.ts` |
+
+**More detail**
+
+| Read | When you need |
+|---|---|
+| [docs/stages-and-worktrees.md](docs/stages-and-worktrees.md) | How stages are copied and applied, how worktrees are linked |
+| [docs/read-only.md](docs/read-only.md) | How the read-only rule is enforced, the state file, the public entry, project rules files, residual risks |
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Project | A folder mounted in `/workplace/<name>` (compose: `${YENA_WORKPLACE:-./workplace}:/workplace`) |
+| Docs | Each project's docs in the md hub, `<YENA_DATA>/md/projects/<name>/`. A project may have docs only, with no folder in `/workplace` |
+| Isolated | Writable for the work session: the project's folder, its docs and its stages |
+| Stage | A copy of a project in `/stage/<name>-stage-<session>-<id>` (inside the container only), for parallel work on one project |
+| Worktree | A git worktree inside the project, for several branches side by side |
+| Work session | From the first `isolate` or `stage make` until `finish` |
+
+## Workflow
+
+1. **Settle which projects a change touches.** The user says so, or the chat asks, unless it is obvious.
+2. **`project isolate <name>…`** exactly those.
+3. **Work.** For parallel work on one project (e.g. different branches) use stages, applied back one at a time, or worktrees.
+4. **`project finish`** when the work is done.
+
+The details are in the md hub (`CLAUDE.md`).
+
+The work session is not tied to a chat: it survives new chats and yena restarts. Its id (8 hex) is part of every stage path. Stage ids count up from 1 within a session and are never reused, even when a copy fails.
 
 ## Commands
 
-| Command | Agent policy | What it does |
+`project` or `project help` shows the generated help; `stage` and `worktree` have nested subcommands (`project stage help`).
+
+### Projects and the session
+
+| Command | Assistant | What it does |
 |---|---|---|
 | `project list` | safe | Projects (files / docs), which are isolated, their stages, the work session |
-| `project new <name>` | confirm | Creates a docs-only project: an empty docs folder `<YENA_DATA>/md/projects/<name>/`, no folder in `/workplace`. Refuses a name that is already a project (files or docs). The new project is not isolated. |
-| `project isolate <name>…` | confirm | Makes the projects writable for the work session: folder, docs folder (created when missing) and stages. Adds to what is already isolated. |
+| `project new <name>` | confirm | Creates a docs-only project: an empty docs folder, no folder in `/workplace`. Refuses a name that is already a project. The new project is not isolated |
+| `project isolate <name>…` | confirm | Makes the projects writable for the work session: folder, docs folder (created when missing) and stages. Adds to what is already isolated |
+| `project finish` | confirm | Ends the work session: every project read-only again, all its stages deleted. The answer names the projects whose docs and task files are read-only again |
+| `project rules [<name>]` | safe | Shows a project's rules file (sanitized), or lists which projects have one |
+
+### Stages and worktrees
+
+| Command | Assistant | What it does |
+|---|---|---|
 | `project stage make <name>` | confirm | Copies the project folder into a new stage and prints only its absolute path |
 | `project stage apply <name> <stageid>` | confirm | Moves the stage's changes into `/workplace/<name>` as uncommitted changes; the stage is kept |
 | `project worktree add <name> <worktree> [--from <commit>]` | confirm | Makes a git worktree of an isolated project in `/workplace/<name>/.yena-worktrees/<worktree>`, on the branch of the same name (a new one unless it exists), and prints its path |
 | `project worktree list [<name>]` | safe | The worktrees with their branches |
 | `project worktree remove <name> <worktree> [--force]` | confirm | Deletes the worktree's folder; the branch and its commits stay. Refuses uncommitted changes without `--force` |
+
+### Changes
+
+| Command | Assistant | What it does |
+|---|---|---|
 | `diff [<name>] [<path>]` | deny | Every uncommitted change of the isolated projects, or of one: tracked and new files, nested repositories and worktrees, up to 60 lines a file (a `<path>` shows it whole). Only the user: it shows files the rules may close to the assistant |
-| `project finish` | confirm | Ends the work session: every project read-only again, all its stages deleted; the answer names the projects whose docs and task files are read-only again |
-| `project rules [<name>]` | safe | Shows a project's rules file (sanitized), or lists which projects have one |
 
-`project` or `project help` shows the help generated by core; `stage make|apply` are nested subcommands (`project stage help`).
+## Code
 
-### Work session
+| File in `src/` | What it holds |
+|---|---|
+| `index.ts` | The plugin: layout, state at load |
+| `commands.ts`, `diff.ts` | The `project` command (one state change at a time), the `diff` command |
+| `state.ts`, `projects.ts` | Names and the state file; listing |
+| `stage.ts`, `worktree.ts` | Stages (make, apply, remove); git worktrees |
+| `rules-store.ts` | The default project rules files |
+| `git.ts` | The only place that spawns: `git` without a shell, `safe.directory` for that call only, credential variables removed, 120 s timeout |
+| `public.ts` | The entry for other modules; pure |
+| `deps/md.ts` | md's `hubDirFor` |
 
-Started by the first `isolate` or `stage make`, ended by `finish`. It is not tied to a chat: it survives new chats and yena restarts. The session id (8 hex) is part of every stage path; stage ids count up from 1 within a session and are never reused, even when a copy fails.
+## Development
 
-### Stages
-
-- `stage make` copies the folder as it is: uncommitted changes, ignored files, symlinks as links. It records the project's `HEAD` as the stage's base. A stage of a project that is not isolated is read-only too. It first scans the tree (no symlinks followed, `node_modules` contents skipped; depth 6, 50 000 folders, 64 repos, 256 links; going over a limit fails):
-  - every git-ignored `node_modules` without tracked files is not copied: the stage gets an absolute symlink to the original (so typecheck and tests work there) and an `info/exclude` line in the owning repo's `.git`, so the stage's status stays clean. A `node_modules` that is tracked or holds tracked files is copied.
-  - every nested git repo (a folder that is the top level of its own repo) gets its `HEAD` recorded as its own base.
-  - a folder yena may not read (`EACCES`/`EPERM`, e.g. a project's own private data) is left out when git ignores it; one git does not ignore fails the stage, so its diff never reads the missing folder as deleted.
-- `stage apply` requires the project to be isolated and, for every repo with changes, a clean top-level repo (untracked files count). It works in three phases:
-  1. Read the stage, no writes: recorded repos must be present, unrecorded repos in the stage are refused, git dirs must be inside the stage. For each repo (the outer one and each nested one) it takes everything changed since its base (commits and uncommitted work, untracked files included, ignored files not; read through a private index, so the stage's own index is untouched); nested repos and links are excluded from the outer patch.
-  2. Check the targets that have changes: clean, real folders (no symlinks in the path), top level of a repo. All failures are listed together and nothing is changed.
-  3. Apply with `git apply --3way` and unstage, outer repo first, then nested by path. A conflict or failure in one repo does not stop the others. The repos end up with plain uncommitted changes and no new commit.
-  
-  Conflicts leave markers. A project without nested repos reports as before (conflicts fail the command with the list of files; a stage with no changes reports so). Otherwise there is one line per repo (`  . : N files changed`, `  modules/x: conflicts in: …`, `  modules/y: not applied: …`) and the footer `Left uncommitted. The stage is kept.`; the command fails when any repo had conflicts or failed. A stage made before nested repos were recorded (no `nested` in its record) applies only the outer repo and says so when the stage has nested repos.
-- `finish` removes the links without touching the originals.
-
-### Worktrees
-
-For several branches of one project side by side, e.g. a chat on each (`src/worktree.ts`).
-
-- They live inside the project, so its isolation, sandbox and rules cover them (the rules module also judges a worktree's path as the project's own); `.git/info/exclude` keeps the folder out of `git status`. Stages leave the folder out.
-- Nothing is in the state file: git and the folder are the record, and `finish` keeps them.
-- The links between a worktree and `.git` are relative, so git works there on the computer too; the worktree is locked, so no `git worktree prune` drops it.
-- Git-ignored `node_modules` are links to the project's own, as in a stage. Nested repositories are not in a worktree; a stage has them.
-- A project whose `.git` is not a folder (a submodule, a worktree itself) gets none. The repository's hooks do not run.
-
-Export (`yena.json` `export.deny`): `state.json` (this machine's work session: isolated projects and stage paths).
-
-## Project rules files
-
-- Each workplace project (and so its stages) has a rules file `<YENA_DATA>/project/rules/<name>.yenarules`, in the `rules` folder of the module's data dir (mode 0700; files 0600).
-- `plugin start`, `project new` and `project isolate` write the default file (`src/rules-store.ts`, `DEFAULT_RULES`) for every workplace project that has none; the write is atomic, a symlink is refused and an existing file is never overwritten; docs-only projects get none.
-- The public entry gives the path (`rulesFileFor`; the access reader's `rulesFile(name)`) and `ProjectAccess.stages`; claude reads the files, the module never does.
-- The model cannot read or write the folder (it is outside the roots and deny write); the user edits the file by hand, and the format is in the claude module's architecture notes (`rules-files.md`).
-
-## How the read-only rule is enforced
-
-The module writes its state to `<YENA_DATA>/project/state.json` (atomically, also at load so the paths are known before any command). Other modules never read this file themselves: they use the public entry `src/public.ts` (`accessReader(dataDir)` with `read`/`readSync` returning roots, docs and writable folders, `isolatedProjects`, `docsRootFor`, `stateFileFor`, `isProjectName`), the one reader of the format. The claude module loads it as an optional dependency and asks it on every file access. The file looks like this:
-
-```json
-{
-	"v": 1,
-	"workplace": "/workplace",
-	"stage": "/stage",
-	"md": "/data/md/projects",
-	"session": {
-		"id": "3f9a1c2e",
-		"startedAt": "2026-10-23T00:00:00.000Z",
-		"isolated": ["web"],
-		"nextStage": 2,
-		"stages": [{"project": "web", "id": 1, "path": "/stage/web-stage-3f9a1c2e-1", "base": "<sha or null>", "nested": [{"path": "modules/x", "base": "<sha or null>"}], "links": ["node_modules"]}]
-	}
-}
-```
-
-`nested` and `links` (relative paths, checked on load) are always written; a record without them predates nested support. `src/public.ts` ignores both. `session` is `null` outside a work session. The claude module allows Edit/Write under the workplace, the stage dir and the hub's `projects/` folder only inside the isolated projects' folders, docs folders and stages; see the claude README, "Projects". An invalid file locks every project there and makes this module's commands refuse to run until it is fixed or deleted.
-
-## Workflow
-
-Before a change, the user says which projects it touches, or the chat asks (unless it is obvious). The chat then isolates exactly those projects and works on them. Stages are for parallel work on one project (e.g. different branches), applied back one at a time. `project finish` when the work is done. The details are in the md hub (`CLAUDE.md`).
-
-## Layout
-
-`src/`: `public.ts` (the public entry above; pure), `deps/md.ts` (the only import of another module: md's `hubDirFor`), `index.ts` (plugin, layout, state at load), `commands.ts` (the `project` command, one state change at a time), `state.ts` (names, state file), `projects.ts` (listing), `stage.ts` (make, apply, remove), `worktree.ts` (git worktrees), `diff.ts` (the `diff` command), `git.ts` (the only place that spawns: `git` without a shell, `safe.directory` for that call only, credential variables removed, 120 s timeout).
-
-Tests: `npm test` in this directory (they need `git`).
-
-## Residual risks
-
-- Edit and Write are confined by the claude module's policy hook; Bash by its sandbox (bubblewrap, claude's `src/chat/sandbox.ts`), which denies writes to every folder that is not isolated and follows isolation changes before each command. On an image without bubblewrap Bash can write anywhere (the chat warns); the claude module then only refuses Bash commands that name this module's data dir.
-- Symlinked project folders are not listed (the write check resolves symlinks, so they could never be written).
-- A stage copy cannot be cancelled midway and may take long for big folders; the assistant's command timeout still applies to the result.
-- `finish` deletes stages whose changes were never applied.
-- Absolute symlinks inside a project point to the same targets from its stage.
-- `node_modules` in a stage is a link to the project's own: `npm install` (or anything else writing there) in a stage changes the real project, while it is isolated. No package installs in a stage.
-- Repos deeper than 6 levels are not found.
-- After a conflict or failure in one repo the others stay applied (partial apply, by design; the report names each).
+`npm test` in this directory (the tests need `git`).
