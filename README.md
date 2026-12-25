@@ -6,6 +6,7 @@ Lets yena work on projects other than itself, without touching the ones a change
 |---|---|
 | Category | `dev` |
 | Commands | `project`, `diff` |
+| Skill | [SKILL.md](SKILL.md), how an assistant uses it |
 | Depends on | `core`, `md` (`hubDirFor`); `git` on `PATH` |
 | Data | `<YENA_DATA>/project/`: `state.json` (the work session) and `rules/` |
 | Not exported | `state.json` (this machine's work session: isolated projects and stage paths) |
