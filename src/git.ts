@@ -1,4 +1,5 @@
 import {spawn} from 'node:child_process';
+import {withoutModelKeys} from './deps/host.js';
 
 export type GitResult = {code: number; stdout: Buffer; stderr: string};
 export type GitOptions = {input?: Buffer; env?: Record<string, string>};
@@ -7,11 +8,10 @@ export type Git = (cwd: string, args: string[], options?: GitOptions) => Promise
 const TIMEOUT_MS = 120_000;
 const STDOUT_MAX = 256 * 1024 * 1024;
 const STDERR_MAX = 64 * 1024;
-const DROP_ENV = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'NODE_TEST_CONTEXT'];
 
 function childEnv(extra: Record<string, string> | undefined): NodeJS.ProcessEnv {
-	const env: NodeJS.ProcessEnv = {...process.env, GIT_TERMINAL_PROMPT: '0', ...extra};
-	for (const name of DROP_ENV) delete env[name];
+	const env: NodeJS.ProcessEnv = withoutModelKeys({...process.env, GIT_TERMINAL_PROMPT: '0', ...extra});
+	delete env['NODE_TEST_CONTEXT'];
 	return env;
 }
 
@@ -51,6 +51,7 @@ export const runGit: Git = (cwd, args, options = {}) =>
 			if (failure) reject(failure);
 			else resolve({code: code ?? 1, stdout: Buffer.concat(out), stderr: err.slice(0, STDERR_MAX)});
 		});
+		// quiet: git may end before it reads its input; its exit code tells
 		child.stdin.on('error', () => {});
 		child.stdin.end(options.input);
 	});

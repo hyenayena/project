@@ -1,11 +1,12 @@
 {
 	"name": "project",
-	"version": "0.4.11",
+	"version": "0.4.13",
 	"category": "dev",
-	"skill": "SKILL.md",
+	"skills": ["skills/project/SKILL.md"],
 	"description": "Project management: mounted projects are read-only until isolated; stages copy a project for parallel work",
 	"runtime": "node",
 	"entry": "src/index.ts",
+	"host": "^0.11.7",
 	"export": {"deny": ["state.json"]},
 	"dependencies": {
 		"core": {

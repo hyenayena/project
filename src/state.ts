@@ -1,6 +1,7 @@
 import {randomBytes} from 'node:crypto';
-import {mkdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
+import {readFileSync} from 'node:fs';
 import path from 'node:path';
+import {writeFileAtomicSync} from './deps/host.js';
 import {isProjectName, NAME_RE, STATE_FILE, STATE_VERSION} from './public.js';
 import {commandError} from './deps/core.js';
 
@@ -21,6 +22,8 @@ export type StageRecord = {
 	base: string | null;
 	nested?: NestedBase[];
 	links?: string[];
+	/** The hash of its changes when they last reached the project whole (apply.ts). */
+	applied?: string;
 };
 
 export type NestedBase = {path: string; base: string | null};
@@ -98,6 +101,10 @@ function parseSession(raw: unknown, layout: Layout): Session | null {
 		const record: StageRecord = {project: s.project, id: sid, path: s.path, base: s.base};
 		if (s.nested !== undefined) record.nested = parseNested(s.nested);
 		if (s.links !== undefined) record.links = parseLinks(s.links);
+		if (s.applied !== undefined) {
+			if (typeof s.applied !== 'string' || !/^[0-9a-f]{64}$/.test(s.applied)) throw new Error('stage applied');
+			record.applied = s.applied;
+		}
 		out.push(record);
 	}
 	return {id, startedAt, isolated: [...isolated] as string[], nextStage: nextStage as number, stages: out};
@@ -121,8 +128,5 @@ export function readState(file: string, layout: Layout): ProjectState {
 }
 
 export function writeState(file: string, state: ProjectState): void {
-	mkdirSync(path.dirname(file), {recursive: true});
-	const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-	writeFileSync(tmp, `${JSON.stringify(state, null, '\t')}\n`, {mode: 0o644});
-	renameSync(tmp, file);
+	writeFileAtomicSync(file, `${JSON.stringify(state, null, '\t')}\n`, {mode: 0o644, dirMode: 0o755});
 }

@@ -2,7 +2,7 @@ import {mkdirSync} from 'node:fs';
 import path from 'node:path';
 import type {ModulePlugin} from '../../../src/api.js';
 import {createProjectCommand} from './commands.js';
-import {noopLog} from './log.js';
+import {noopLog} from './deps/host.js';
 import {createDiffCommand} from './diff.js';
 import {docsRootFor} from './public.js';
 import {ensureProjectRules} from './rules-store.js';

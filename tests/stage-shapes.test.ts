@@ -3,7 +3,8 @@ import {existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync
 import path from 'node:path';
 import {after, describe, it} from 'node:test';
 import {runGit} from '../src/git.js';
-import {applyStage, makeStage, removeStage} from '../src/stage.js';
+import {applyStage} from '../src/apply.js';
+import {makeStage, removeStage} from '../src/stage.js';
 import type {Session, StageRecord} from '../src/state.js';
 import {git, repo, sandbox} from './helpers.js';
 
@@ -32,11 +33,11 @@ describe('a workplace project shaped like yena', () => {
 
 	it('links every ignored node_modules, keeps stage repositories clean and the state free of absolute paths', async () => {
 		const stage = await make('yena');
-		assert.equal(readlinkSync(path.join(stage.path, 'node_modules')), path.join(yena, 'node_modules'));
+		assert.equal(readlinkSync(path.join(stage.path, 'node_modules', '.bin', 'tsc')), path.join(yena, 'node_modules', '.bin', 'tsc'));
 		for (const m of mods) {
 			const link = path.join(stage.path, 'modules', m, 'node_modules');
-			assert.ok(lstatSync(link).isSymbolicLink());
-			assert.ok(path.isAbsolute(readlinkSync(link)));
+			assert.ok(lstatSync(link).isDirectory());
+			assert.ok(path.isAbsolute(readlinkSync(path.join(link, 'dep'))));
 			assert.equal(status(path.join(stage.path, 'modules', m)), '');
 		}
 		assert.ok(lstatSync(path.join(stage.path, 'modules', 'tracked', 'node_modules')).isDirectory());

@@ -26,6 +26,35 @@ export function rulesFileFor(moduleDataDir: string, name: string): string {
 	return path.join(projectDataDirFor(moduleDataDir), RULES_DIR, `${name}${RULES_EXT}`);
 }
 
+/** Git worktrees of a project; not a part of the project, so no scan or stage enters it. */
+export const WORKTREES_DIR = '.yena-worktrees';
+/** In a worktree's git data: the nested repositories it has worktrees of, a path a line. */
+export const NESTED_FILE = 'yena-nested';
+
+/** What work in a worktree may write: its folder, the docs, and of each repository commits on a branch, never hooks or the config. */
+export function worktreeWrites(project: {dir: string; docs: string}, name: string): string[] {
+	const dir = path.join(project.dir, WORKTREES_DIR, name);
+	const gitData = (rel: string): string[] => {
+		const repo = path.join(project.dir, rel, '.git');
+		let admin: string;
+		try {
+			admin = path.resolve(dir, rel, /^gitdir: (.+)$/m.exec(readFileSync(path.join(dir, rel, '.git'), 'utf8'))?.[1] ?? '');
+		} catch {
+			// quiet: no worktree there, so nothing of its repository is open
+			return [];
+		}
+		if (path.dirname(admin) !== path.join(repo, 'worktrees')) return [];
+		return [...['objects', 'refs', 'logs'].map(d => path.join(repo, d)), admin];
+	};
+	let nested: string[] = [];
+	try {
+		nested = readFileSync(path.join(project.dir, '.git', 'worktrees', name, NESTED_FILE), 'utf8').split('\n').filter(l => l !== '' && path.posix.normalize(l) === l && !l.startsWith('/') && !l.startsWith('..'));
+	} catch {
+		// quiet: a worktree without nested repositories
+	}
+	return [dir, project.docs, ...['', ...nested].flatMap(gitData)];
+}
+
 export type ProjectAccess = {
 	roots: string[];
 	docs: string;

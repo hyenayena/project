@@ -6,7 +6,7 @@ Lets yena work on projects other than itself, without touching the ones a change
 |---|---|
 | Category | `dev` |
 | Commands | `project`, `diff` |
-| Skill | [SKILL.md](SKILL.md), how an assistant uses it |
+| Skill | [skills/project/SKILL.md](skills/project/SKILL.md), how an assistant uses it |
 | Depends on | `core`, `md` (`hubDirFor`); `git` on `PATH` |
 | Data | `<YENA_DATA>/project/`: `state.json` (the work session) and `rules/` |
 | Not exported | `state.json` (this machine's work session: isolated projects and stage paths) |
@@ -52,7 +52,7 @@ The work session is not tied to a chat: it survives new chats and yena restarts.
 | `project list` | safe | Projects (files / docs), which are isolated, their stages, the work session |
 | `project new <name>` | confirm | Creates a docs-only project: an empty docs folder, no folder in `/workplace`. Refuses a name that is already a project. The new project is not isolated |
 | `project isolate <name>…` | confirm | Makes the projects writable for the work session: folder, docs folder (created when missing) and stages. Adds to what is already isolated |
-| `project finish` | confirm | Ends the work session: every project read-only again, all its stages deleted. The answer names the projects whose docs and task files are read-only again |
+| `project finish [--force]` | confirm | Ends the work session: every project read-only again, all its stages deleted. Refuses while a stage has changes that were not applied. The answer names the projects whose docs and task files are read-only again |
 | `project rules [<name>]` | safe | Shows a project's rules file (sanitized), or lists which projects have one |
 
 ### Stages and worktrees
@@ -60,9 +60,10 @@ The work session is not tied to a chat: it survives new chats and yena restarts.
 | Command | Assistant | What it does |
 |---|---|---|
 | `project stage make <name> [<count>]` | safe | Copies the project folder into a new stage, or up to 8, and prints only their absolute paths, one a line |
+| `project stage list [<name>]` | safe | The stages with their folders, and which have changes that are not in the project yet |
 | `project stage apply <name> <stageid>…` | confirm | Merges the stages' changes into `/workplace/<name>` as uncommitted changes, one after another, up to the first that fails; the stages are kept |
-| `project stage remove <name> <stageid>…` | confirm | Deletes stages; what was not applied is lost |
-| `project worktree add <name> <worktree> [--from <commit>]` | confirm | Makes a git worktree of an isolated project in `/workplace/<name>/.yena-worktrees/<worktree>`, on the branch of the same name (a new one unless it exists), and prints its path |
+| `project stage remove <name> <stageid>… [--force]` | confirm | Deletes stages. Refuses changes that were not applied without `--force` |
+| `project worktree add <name> <worktree> [--from <commit>] [--no-nested]` | confirm | Makes a git worktree of an isolated project in `/workplace/<name>/.yena-worktrees/<worktree>`, on the branch of the same name (a new one unless it exists), with one of every nested repository in it, and prints its path |
 | `project worktree list [<name>]` | safe | The worktrees with their branches |
 | `project worktree remove <name> <worktree> [--force]` | confirm | Deletes the worktree's folder; the branch and its commits stay. Refuses uncommitted changes without `--force` |
 
@@ -78,8 +79,11 @@ The work session is not tied to a chat: it survives new chats and yena restarts.
 |---|---|
 | `index.ts` | The plugin: layout, state at load |
 | `commands.ts`, `diff.ts` | The `project` command (one state change at a time), the `diff` command |
+| `commands/` | Its help; the two nested commands; what they share |
 | `state.ts`, `projects.ts` | Names and the state file; listing |
-| `stage.ts`, `worktree.ts` | Stages (make, apply, remove); git worktrees |
+| `stage.ts`, `apply.ts` | Stages: made and removed; compared and applied |
+| `worktree.ts` | Git worktrees |
+| `scan.ts`, `copy.ts`, `packages.ts`, `repo.ts` | What is in a project's folder; copying it; the links to its packages; small git questions |
 | `rules-store.ts` | The default project rules files |
 | `git.ts` | The only place that spawns: `git` without a shell, `safe.directory` for that call only, credential variables removed, 120 s timeout |
 | `public.ts` | The entry for other modules; pure |
