@@ -33,7 +33,7 @@ describe('project command', () => {
 		const policy = Object.fromEntries((command.subcommands ?? []).map(s => [s.name, s.agent]));
 		assert.deepEqual(policy, {list: 'safe', new: 'confirm', isolate: 'confirm', stage: 'confirm', worktree: 'confirm', rules: 'safe', finish: 'confirm'});
 		const stage = command.subcommands!.find(s => s.name === 'stage')!;
-		assert.deepEqual(stage.subcommands!.map(s => [s.name, s.agent]), [['make', 'safe'], ['apply', 'confirm'], ['remove', 'confirm']]);
+		assert.deepEqual(stage.subcommands!.map(s => [s.name, s.agent]), [['make', 'safe'], ['list', 'safe'], ['apply', 'confirm'], ['remove', 'confirm']]);
 		assert.equal(command.agent, 'confirm');
 	});
 
@@ -202,7 +202,27 @@ describe('stage apply with nested repositories', () => {
 			/Error: Applied stage \d+ to .*mono:\n {2}modules\/a: conflicts in: x\.txt\n {2}modules\/b: 1 file changed\nLeft uncommitted/,
 		);
 		assert.equal(readFileSync(path.join(mono, 'modules', 'b', 'y.txt'), 'utf8'), 'y changed\n');
-		await run('finish');
+
+		const third = await run('stage', 'make', 'mono');
+		const id3 = path.basename(third).split('-').pop() ?? '';
+		repo(path.join(third, 'modules', 'new'), {'n.txt': 'n\n'});
+		const fourth = path.basename(await run('stage', 'make', 'mono')).split('-').pop();
+		const list = await run('stage', 'list', 'mono');
+		assert.match(list, new RegExp(`^mono  ${id}  ${first}  applied$`, 'm'));
+		assert.match(list, new RegExp(`^mono  ${id2} .* 2 changed files not applied$`, 'm'));
+		assert.match(list, new RegExp(`^mono  ${id3} .* cannot tell what changed: it has new repositories: modules/new$`, 'm'));
+		assert.match(list, new RegExp(`^mono  ${fourth} .* no changes$`, 'm'));
+
+		const before = readFileSync(path.join(box.dataDir, STATE_FILE), 'utf8');
+		await assert.rejects(run('finish'), new RegExp(`Changes would be lost. The work session goes on.\n  stage ${id2} of mono: 2 changed files not applied\n  stage ${id3} of mono: cannot tell`));
+		await assert.rejects(run('stage', 'remove', 'mono', id ?? '', id2), /Nothing was removed/);
+		assert.equal(readFileSync(path.join(box.dataDir, STATE_FILE), 'utf8'), before);
+		assert.ok(existsSync(first) && existsSync(second));
+		await run('stage', 'remove', 'mono', id2, '--force');
+		writeFileSync(path.join(first, 'a.txt'), 'changed again\n');
+		assert.match(await run('stage', 'list'), new RegExp(`^mono  ${id} .* 2 changed files not applied$`, 'm'));
+		assert.match(await run('finish', '--force'), /3 stages removed/);
+		assert.equal(await run('stage', 'list'), 'No stages');
 	});
 });
 

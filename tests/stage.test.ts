@@ -3,7 +3,9 @@ import {chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, 
 import path from 'node:path';
 import {after, describe, it} from 'node:test';
 import {runGit} from '../src/git.js';
-import {applyStage, makeStage, removeStage, scanTree} from '../src/stage.js';
+import {applyStage} from '../src/apply.js';
+import {scanTree} from '../src/scan.js';
+import {makeStage, removeStage} from '../src/stage.js';
 import type {Session, StageRecord} from '../src/state.js';
 import {git, repo, sandbox} from './helpers.js';
 
@@ -139,7 +141,8 @@ describe('applyStage', () => {
 
 	it('reports no changes for an untouched stage', async () => {
 		const stage = await make('web');
-		assert.deepEqual(await applyStage({layout, stage, git: runGit}), {
+		const {digest: _, ...result} = await applyStage({layout, stage, git: runGit});
+		assert.deepEqual(result, {
 			files: 0,
 			repos: [{repo: '', files: 0, outcome: 'unchanged'}],
 			legacy: false,
@@ -247,8 +250,8 @@ describe('nested repositories', () => {
 		const stage = await make('mono');
 		assert.deepEqual(stage.nested, ['a', 'b', 'c'].map(m => ({path: `modules/${m}`, base: headOf(path.join(mono, 'modules', m))})));
 		assert.deepEqual(stage.links, ['modules/a/node_modules', 'node_modules']);
-		assert.equal(readlinkSync(path.join(stage.path, 'node_modules')), path.join(mono, 'node_modules'));
-		assert.equal(readlinkSync(path.join(stage.path, 'modules', 'a', 'node_modules')), path.join(mono, 'modules', 'a', 'node_modules'));
+		assert.equal(readlinkSync(path.join(stage.path, 'node_modules', 'pkg')), path.join(mono, 'node_modules', 'pkg'));
+		assert.equal(readlinkSync(path.join(stage.path, 'modules', 'a', 'node_modules', 'dep')), path.join(mono, 'modules', 'a', 'node_modules', 'dep'));
 		assert.ok(lstatSync(path.join(stage.path, 'modules', 'b', 'node_modules')).isDirectory());
 		assert.ok(lstatSync(path.join(stage.path, 'modules', 'a', '.git')).isDirectory());
 		assert.equal(status(stage.path), '');

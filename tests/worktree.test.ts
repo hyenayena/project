@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import {existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
+import {existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {after, describe, it} from 'node:test';
 import {createProjectCommand} from '../src/commands.js';
 import {createDiffCommand, parsePatch} from '../src/diff.js';
+import {worktreeWrites} from '../src/public.js';
 import {STATE_FILE} from '../src/state.js';
 import {context, git, noopLog, repo, sandbox} from './helpers.js';
 
@@ -38,10 +39,14 @@ describe('project worktree', () => {
 	it('adds one on a branch of its own, clean on both sides, with linked node_modules', async () => {
 		const out = await runs(project, 'worktree', 'add', 'web', 'fix');
 		assert.equal(out.split('\n')[0], tree);
-		assert.match(out, /new branch fix; uncommitted changes of web are not in it. 1 node_modules folder linked/);
-		assert.match(out, /1 nested repository of web left out/);
+		assert.match(out, /new branch fix; uncommitted changes of web are not in it. Its node_modules link to the packages/);
+		assert.match(out, /On branches of that name too, each a repository to commit in: inner\./);
 		assert.equal(readFileSync(path.join(tree, 'a.txt'), 'utf8'), 'one\ntwo\n');
-		assert.ok(lstatSync(path.join(tree, 'node_modules')).isSymbolicLink());
+		assert.ok(lstatSync(path.join(tree, 'node_modules')).isDirectory());
+		assert.equal(readlinkSync(path.join(tree, 'node_modules', 'x')), '../../../node_modules/x', 'relative, so it holds on the computer too');
+		assert.equal(readFileSync(path.join(tree, 'inner', 'i.txt'), 'utf8'), 'i\n');
+		assert.equal(git(path.join(tree, 'inner'), 'rev-parse', '--abbrev-ref', 'HEAD').trim(), 'fix');
+		assert.equal(git(path.join(web, 'inner'), 'status', '--porcelain'), '');
 		assert.ok(existsSync(path.join(tree, 'node_modules', 'x')));
 		assert.equal(git(web, 'status', '--porcelain'), '');
 		assert.equal(git(tree, 'status', '--porcelain'), '');
@@ -57,6 +62,8 @@ describe('project worktree', () => {
 		try {
 			git(path.join(moved, 'web'), 'worktree', 'prune', '--expire', 'now');
 			assert.equal(git(path.join(moved, 'web', '.yena-worktrees', 'fix'), 'status', '--porcelain'), '');
+			git(path.join(moved, 'web', 'inner'), 'worktree', 'prune', '--expire', 'now');
+			assert.equal(git(path.join(moved, 'web', '.yena-worktrees', 'fix', 'inner'), 'status', '--porcelain'), '');
 			assert.match(git(path.join(moved, 'web'), 'worktree', 'list'), /web-mac\/web\/\.yena-worktrees\/fix|workplace-mac\/web\/\.yena-worktrees\/fix/);
 		} finally {
 			renameSync(moved, layout.workplace);
@@ -91,6 +98,17 @@ describe('project worktree', () => {
 		await assert.rejects(runs(diff, 'ghost'), /No project ghost/);
 	});
 
+	it('opens the commits of its repositories for writing, never hooks or the config', () => {
+		const inner = path.join(web, 'inner', '.git');
+		assert.deepEqual(worktreeWrites({dir: web, docs: '/docs/web'}, 'fix'), [
+			tree,
+			'/docs/web',
+			...['objects', 'refs', 'logs', 'worktrees/fix'].map(d => path.join(web, '.git', d)),
+			...['objects', 'refs', 'logs', 'worktrees/inner'].map(d => path.join(inner, d)),
+		]);
+		assert.deepEqual(worktreeWrites({dir: web, docs: '/docs/web'}, 'ghost'), [path.join(web, '.yena-worktrees', 'ghost'), '/docs/web']);
+	});
+
 	it('removes one only when nothing is lost; the branch stays', async () => {
 		await assert.rejects(runs(project, 'worktree', 'remove', 'web', 'fix'), /uncommitted changes/);
 		git(tree, 'commit', '-qam', 'work');
@@ -104,6 +122,49 @@ describe('project worktree', () => {
 		await runs(project, 'worktree', 'rm', 'web', 'fix', '--force');
 		assert.equal(await runs(project, 'worktree', 'list', 'web'), 'No worktrees');
 		await assert.rejects(runs(project, 'worktree', 'remove', 'web', 'fix'), /No worktree fix/);
+	});
+});
+
+describe('project worktree with nested repositories', () => {
+	const mono = path.join(layout.workplace, 'mono');
+	repo(mono, {'a.txt': 'a\n', '.gitignore': 'modules/\n'});
+	for (const m of ['one', 'two']) repo(path.join(mono, 'modules', m), {'m.txt': `${m}\n`});
+	mkdirSync(path.join(mono, 'modules', 'empty'));
+	git(path.join(mono, 'modules', 'empty'), 'init', '-q');
+	const at = path.join(mono, '.yena-worktrees', 'job');
+	const branches = (m: string) => git(path.join(mono, 'modules', m), 'branch', '--format=%(refname:short)').trim().split('\n');
+
+	it('keeps the branch of a nested repository only when it has commits, and refuses uncommitted work in one', async () => {
+		await runs(project, 'isolate', 'mono');
+		const out = await runs(project, 'worktree', 'add', 'mono', 'job');
+		assert.match(out, /modules\/one, modules\/two\./);
+		assert.match(out, /Left out: modules\/empty\./);
+		writeFileSync(path.join(at, 'modules', 'one', 'm.txt'), 'changed\n');
+		assert.match(await runs(diff, 'mono'), /^mono\/modules\/one, worktree job$/m);
+		await assert.rejects(runs(project, 'worktree', 'remove', 'mono', 'job'), /modules\/one has uncommitted changes/);
+		assert.ok(existsSync(path.join(at, 'modules', 'two', 'm.txt')), 'nothing is removed by a refusal');
+		git(path.join(at, 'modules', 'one'), 'commit', '-qam', 'work');
+		assert.match(await runs(project, 'worktree', 'remove', 'mono', 'job'), /branch job stays. It stays in modules\/one too/);
+		assert.ok(!existsSync(at));
+		assert.deepEqual([branches('one'), branches('two')], [['job', 'main'], ['main']]);
+	});
+
+	it('undoes everything when one of them fails, and can leave them out', async () => {
+		git(path.join(mono, 'modules', 'two'), 'checkout', '-qb', 'busy');
+		await assert.rejects(runs(project, 'worktree', 'add', 'mono', 'busy'), /worktree add failed/);
+		assert.ok(!existsSync(path.join(mono, '.yena-worktrees', 'busy')));
+		assert.deepEqual([git(mono, 'branch', '--format=%(refname:short)').includes('busy'), branches('one'), branches('two')], [false, ['job', 'main'], ['busy', 'main']]);
+		await assert.rejects(runs(project, 'worktree', 'add', 'mono', 'job', '--from', 'main'), /already exists/);
+		assert.match(await runs(project, 'worktree', 'add', 'mono', 'alone', '--no-nested'), /Left out: modules/);
+		assert.ok(!existsSync(path.join(mono, '.yena-worktrees', 'alone', 'modules')));
+		await runs(project, 'worktree', 'remove', 'mono', 'alone');
+	});
+
+	it('--force removes uncommitted work in all of them', async () => {
+		await runs(project, 'worktree', 'add', 'mono', 'gone');
+		writeFileSync(path.join(mono, '.yena-worktrees', 'gone', 'modules', 'one', 'm.txt'), 'x\n');
+		await runs(project, 'worktree', 'remove', 'mono', 'gone', '--force');
+		assert.deepEqual(branches('one'), ['job', 'main']);
 	});
 });
 

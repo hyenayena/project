@@ -4,7 +4,7 @@ import type {Command, StyledBlock} from '../../../src/api.js';
 import {commandError, line, printStyled, sanitizeBlock, span} from './deps/core.js';
 import {type Git, runGit} from './git.js';
 import {findProject} from './projects.js';
-import {scanTree} from './stage.js';
+import {scanTree} from './scan.js';
 import {checkName, type Layout, readState, type StageRecord} from './state.js';
 import {listWorktrees} from './worktree.js';
 
@@ -60,8 +60,10 @@ export function parsePatch(patch: string): FileDiff[] {
 async function newFile(dir: string, name: string): Promise<FileDiff> {
 	const blank: FileDiff = {name, status: 'new', added: 0, removed: 0, lines: []};
 	const file = path.join(dir, name);
+	// quiet: the file is gone: shown without lines
 	const st = await lstat(file).catch(() => undefined);
 	if (!st?.isFile()) return blank;
+	// quiet: a file that cannot be read is shown without lines
 	const handle = await open(file, 'r').catch(() => undefined);
 	if (!handle) return blank;
 	try {
@@ -97,9 +99,18 @@ async function repoDiff(git: Git, dir: string, label: string, own: string, from?
 
 async function projectDiffs(git: Git, layout: Layout, project: string, stages: readonly StageRecord[]): Promise<RepoDiff[]> {
 	const root = path.join(layout.workplace, project);
+	// quiet: no .git there
 	const isRepo = async (dir: string) => (await lstat(path.join(dir, '.git')).catch(() => undefined)) !== undefined;
 	const nested = (await scanTree(root)).repos.map(rel => ({dir: path.join(root, rel), label: `${project}/${rel}`, own: `${rel}/`}));
-	const trees = (await listWorktrees(git, layout, project)).map(t => ({dir: t.path, label: `${project}, worktree ${t.name}${t.branch === undefined || t.branch === t.name ? '' : ` (${t.branch})`}`, own: ''}));
+	const trees = (
+		await Promise.all(
+			(await listWorktrees(git, layout, project)).map(async t => {
+				const where = `, worktree ${t.name}${t.branch === undefined || t.branch === t.name ? '' : ` (${t.branch})`}`;
+				const inner = (await scanTree(t.path)).repos.map(rel => ({dir: path.join(t.path, rel), label: `${project}/${rel}${where}`, own: `${rel}/`}));
+				return [{dir: t.path, label: `${project}${where}`, own: ''}, ...inner];
+			}),
+		)
+	).flat();
 	const staged = stages.flatMap(s => [
 		{dir: s.path, label: `${project}, stage ${s.id}`, own: '', from: s.base},
 		...(s.nested ?? []).map(n => ({dir: path.join(s.path, n.path), label: `${project}/${n.path}, stage ${s.id}`, own: `${n.path}/`, from: n.base})),
