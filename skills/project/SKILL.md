@@ -42,6 +42,17 @@ work session: use the console tool.
 - `node_modules` in both holds links to the project's packages. You may install there: it changes that copy only. A package
   added to a stage reaches the project as the change of `package.json` and the lock file; install in the project after it.
 
+## Git where the rules hold files in place
+In Bash `.yenarules` and `.git/config` of a project cannot be replaced, so these fail there and nothing is wrong with git:
+- **A merge, pull, rebase or switch that changes `.yenarules`** stops with "unable to unlink old '.yenarules': Device or
+  resource busy" and may leave new files behind. Look first: `git diff --name-only HEAD...<branch>`. If `.yenarules` is in
+  it, work in a clone or a worktree in `/tmp` (`git worktree add --detach /tmp/<name>`): merge, test, commit and push from
+  there. Bringing it into the project's own folder changes the user's rules, so that step is the user's: give them the command.
+- **After one that stopped**: `git restore --staged --worktree .` only if there was no uncommitted work, then delete the new
+  files it left (`git status` shows them).
+- **`git remote add`, `git push -u`, `git config`**: give the address and the branch on the command line
+  (`git push <url> HEAD:<branch>`), do it in a clone in `/tmp`, or change `.git/config` with Edit, which asks the user.
+
 ## Other
 - `project new <name>` makes a project with docs only.
 - `project rules [<name>]` shows which paths the user closed in a project. The user changes that file, not you.

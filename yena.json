@@ -1,6 +1,6 @@
 {
 	"name": "project",
-	"version": "0.4.13",
+	"version": "0.4.14",
 	"category": "dev",
 	"skills": ["skills/project/SKILL.md"],
 	"description": "Project management: mounted projects are read-only until isolated; stages copy a project for parallel work",
